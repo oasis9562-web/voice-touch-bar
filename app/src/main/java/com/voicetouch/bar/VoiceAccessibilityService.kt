@@ -1,9 +1,11 @@
 package com.voicetouch.bar
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -447,15 +449,24 @@ class VoiceAccessibilityService : AccessibilityService() {
             val newText = prefix + finalInsertion + suffix
             val newCursorPos = prefix.length + finalInsertion.length
 
+            val targetBounds = Rect()
+            target.getBoundsInScreen(targetBounds)
+
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
             val setArgs = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
             }
-            var inserted = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+            val setResult = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
 
-            if (!inserted) {
-                inserted = pasteFallback(target, finalInsertion, rawStart, rawEnd)
+            // Verify whether ACTION_SET_TEXT actually modified the field (WebView/React/Antigravity
+            // often return true while silently ignoring ACTION_SET_TEXT before focus/click).
+            val verifiedNativeInsert = if (setResult) {
+                target.refresh()
+                val actualAfter = extractRealText(target)
+                actualAfter == newText || actualAfter.contains(textToInsert)
+            } else {
+                false
             }
 
             lastPackageName = targetPkg
@@ -464,33 +475,135 @@ class VoiceAccessibilityService : AccessibilityService() {
             savedCursorEnd = newCursorPos
             hasSavedCursor = true
 
-            // Open Samsung / Google system keyboard immediately
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            applySelection(target, newCursorPos)
+            if (verifiedNativeInsert) {
+                // Native EditText (e.g. KakaoTalk): open Samsung/Google keyboard immediately
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                applySelection(target, newCursorPos)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    softKeyboardController.showMode = SHOW_MODE_AUTO
-                } catch (_: Exception) {
-                }
-            }
-
-            // Re-apply exact cursor position after IME finishes opening
-            mainHandler.postDelayed({
-                val refreshed = findTargetEditableNode()
-                if (refreshed != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
-                        applySelection(refreshed, newCursorPos)
-                    } finally {
-                        refreshed.recycle()
+                        softKeyboardController.showMode = SHOW_MODE_AUTO
+                    } catch (_: Exception) {
                     }
                 }
-            }, 160L)
 
-            return inserted
+                mainHandler.postDelayed({
+                    val refreshed = findTargetEditableNode()
+                    if (refreshed != null) {
+                        try {
+                            applySelection(refreshed, newCursorPos)
+                        } finally {
+                            refreshed.recycle()
+                        }
+                    }
+                }, 160L)
+                return true
+            }
+
+            // Universal fallback for WebView / React / PWA / Antigravity / Chrome / custom editors:
+            // 1. Activate & focus the input box via click + real tap gesture (opens keyboard & editor)
+            // 2. Paste via clipboard ACTION_PASTE once focused (triggers standard onPaste/onChange)
+            Log.i(TAG, "ACTION_SET_TEXT unverified/rejected; switching to universal focus+paste fallback")
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (targetBounds.width() > 0 && targetBounds.height() > 0) {
+                dispatchTapGesture(targetBounds.centerX().toFloat(), targetBounds.centerY().toFloat())
+            }
+            activateAndPasteUniversal(finalInsertion, rawStart, rawEnd, newCursorPos)
+            return true
         } finally {
             target.recycle()
+        }
+    }
+
+    private fun activateAndPasteUniversal(
+        textToPaste: String,
+        selStart: Int,
+        selEnd: Int,
+        expectedCursorPos: Int
+    ) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val prevClip = try {
+            cm.primaryClip
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            cm.setPrimaryClip(ClipData.newPlainText("voicetouch", textToPaste))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed setting clipboard for universal paste: ${e.message}")
+            return
+        }
+
+        fun attemptPaste(retryRemaining: Int) {
+            val focused = findTargetEditableNode()
+            if (focused == null) {
+                if (retryRemaining > 0) {
+                    mainHandler.postDelayed({ attemptPaste(retryRemaining - 1) }, 220L)
+                } else {
+                    restoreClipboardDelayed(cm, prevClip, 500L)
+                }
+                return
+            }
+
+            try {
+                val beforeText = extractRealText(focused)
+                focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+
+                if (selStart in 0..beforeText.length && selEnd in selStart..beforeText.length) {
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selStart)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
+                    }
+                    focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+
+                val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                focused.refresh()
+                val afterText = extractRealText(focused)
+                val verified = pasted && (afterText != beforeText || afterText.contains(textToPaste.trim()))
+
+                if (verified) {
+                    applySelection(focused, expectedCursorPos)
+                    restoreClipboardDelayed(cm, prevClip, 500L)
+                } else if (retryRemaining > 0) {
+                    mainHandler.postDelayed({ attemptPaste(retryRemaining - 1) }, 220L)
+                } else {
+                    restoreClipboardDelayed(cm, prevClip, 500L)
+                }
+            } finally {
+                focused.recycle()
+            }
+        }
+
+        // Wait briefly for WebView/React editor to gain focus after tap gesture
+        mainHandler.postDelayed({ attemptPaste(retryRemaining = 2) }, 240L)
+    }
+
+    private fun restoreClipboardDelayed(
+        cm: ClipboardManager,
+        prevClip: ClipData?,
+        delayMs: Long
+    ) {
+        if (prevClip == null) return
+        mainHandler.postDelayed({
+            try {
+                cm.setPrimaryClip(prevClip)
+            } catch (_: Exception) {
+            }
+        }, delayMs)
+    }
+
+    private fun dispatchTapGesture(x: Float, y: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, null)
+        } catch (e: Exception) {
+            Log.w(TAG, "dispatchTapGesture failed: ${e.message}")
         }
     }
 
@@ -503,13 +616,18 @@ class VoiceAccessibilityService : AccessibilityService() {
     )
 
     /**
-     * Quick-tap passthrough: focuses & clicks the underlying input box so normal typing opens immediately.
+     * Quick-tap passthrough: focuses & clicks (plus tap gesture for WebViews) so normal typing opens immediately.
      */
     fun focusEditableAndShowKeyboard(): Boolean {
         val target = findTargetEditableNode() ?: return false
         return try {
+            val bounds = Rect()
+            target.getBoundsInScreen(bounds)
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+            }
             if (hasSavedCursor && savedCursorStart >= 0) {
                 val pos = savedCursorStart
                 mainHandler.postDelayed({
@@ -521,7 +639,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                             refreshed.recycle()
                         }
                     }
-                }, 140L)
+                }, 180L)
             }
             true
         } finally {
