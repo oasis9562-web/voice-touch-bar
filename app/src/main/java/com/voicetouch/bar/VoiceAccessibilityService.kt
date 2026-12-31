@@ -62,9 +62,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var savedCursorEnd: Int = -1
     private var hasSavedCursor: Boolean = false
 
-    // Currently anchored input box identity (prevents jumping from top search bar to bottom inputs on scroll)
+    // Currently anchored input box identity & cached node for <1ms refresh without full tree scan
     private var currentAnchorPackage: String? = null
     private var currentAnchorViewId: String? = null
+    private var cachedAnchorNode: AccessibilityNodeInfo? = null
+    private var activeScreenPackage: String? = null
+    private var activeScreenClass: String? = null
 
     // Monotonic generation counter to cancel stale delayed paste/verification callbacks
     private var insertGeneration: Long = 0L
@@ -81,9 +84,9 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var liveNeedsLeadingSpace: Boolean = false
     private var liveLastInserted: String = ""
 
-    private var syncScheduled = false
+    private var scheduledSyncAtMs: Long = Long.MAX_VALUE
     private val syncRunnable = Runnable {
-        syncScheduled = false
+        scheduledSyncAtMs = Long.MAX_VALUE
         syncTargetEditableBounds()
     }
 
@@ -92,11 +95,12 @@ class VoiceAccessibilityService : AccessibilityService() {
         instance = this
         Log.i(TAG, "VoiceAccessibilityService connected")
         updateKeyboardVisibility()
-        scheduleBoundsSync(100L)
+        scheduleBoundsSync(30L)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        clearCachedAnchor()
         mainHandler.removeCallbacksAndMessages(null)
         if (instance === this) {
             instance = null
@@ -109,21 +113,63 @@ class VoiceAccessibilityService : AccessibilityService() {
         if (event == null) return
 
         when (event.eventType) {
-            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val pkg = event.packageName?.toString()
+                val cls = event.className?.toString()
                 updateKeyboardVisibility()
-                scheduleBoundsSync(100L)
+
+                // Ignore our own overlay window events so we don't hide our own anchor
+                if (pkg != null && pkg != packageName) {
+                    val screenChanged = pkg != activeScreenPackage || (cls != null && cls != activeScreenClass)
+                    activeScreenPackage = pkg
+                    if (cls != null) activeScreenClass = cls
+
+                    if (screenChanged && !isLiveSessionActive) {
+                        // Immediately hide old anchor in 0ms on Back / screen / dialog change -> ZERO ghosting!
+                        hideAnchorImmediately()
+                        if (!isKeyboardVisible) {
+                            syncTargetEditableBounds()
+                            // One quick follow-up after activity transition animation settles
+                            scheduleBoundsSync(130L)
+                        }
+                        return
+                    }
+                }
+                if (!isKeyboardVisible && !isLiveSessionActive) {
+                    scheduleBoundsSync(20L)
+                }
+            }
+
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                updateKeyboardVisibility()
+                if (!isKeyboardVisible && !isLiveSessionActive) {
+                    if (!fastRefreshCachedAnchor()) {
+                        hideAnchorImmediately()
+                        scheduleBoundsSync(0L)
+                    }
+                }
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 if (!isKeyboardVisible && !isLiveSessionActive) {
-                    scheduleBoundsSync(80L)
+                    if (!fastRefreshCachedAnchor()) {
+                        // Anchor scrolled off-screen or detached -> hide immediately in 0ms, then rescan
+                        hideAnchorImmediately()
+                        scheduleBoundsSync(35L)
+                    }
                 }
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (!isKeyboardVisible && !isLiveSessionActive) {
-                    scheduleBoundsSync(140L)
+                    if (cachedAnchorNode != null) {
+                        if (!fastRefreshCachedAnchor()) {
+                            hideAnchorImmediately()
+                            scheduleBoundsSync(40L)
+                        }
+                    } else {
+                        scheduleBoundsSync(50L)
+                    }
                 }
             }
 
@@ -137,8 +183,8 @@ class VoiceAccessibilityService : AccessibilityService() {
                 lastTextChangedTimeMs = android.os.SystemClock.uptimeMillis()
                 if (!isLiveSessionActive) {
                     captureCursorFromNode(event.source, event.packageName?.toString())
-                    if (!isKeyboardVisible) {
-                        scheduleBoundsSync(100L)
+                    if (!isKeyboardVisible && !fastRefreshCachedAnchor()) {
+                        scheduleBoundsSync(50L)
                     }
                 }
             }
@@ -148,7 +194,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 if (!isLiveSessionActive) {
                     captureCursorFromNode(event.source, event.packageName?.toString())
                     if (!isKeyboardVisible) {
-                        scheduleBoundsSync(100L)
+                        scheduleBoundsSync(30L)
                     }
                 }
             }
@@ -163,9 +209,58 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     private fun scheduleBoundsSync(delayMs: Long) {
-        if (syncScheduled) return
-        syncScheduled = true
-        mainHandler.postDelayed(syncRunnable, delayMs)
+        val now = android.os.SystemClock.uptimeMillis()
+        val targetTime = now + delayMs
+        if (targetTime >= scheduledSyncAtMs) return
+        mainHandler.removeCallbacks(syncRunnable)
+        scheduledSyncAtMs = targetTime
+        if (delayMs <= 0L) {
+            mainHandler.post(syncRunnable)
+        } else {
+            mainHandler.postDelayed(syncRunnable, delayMs)
+        }
+    }
+
+    private fun clearCachedAnchor() {
+        cachedAnchorNode?.let {
+            try {
+                it.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        cachedAnchorNode = null
+    }
+
+    private fun hideAnchorImmediately() {
+        clearCachedAnchor()
+        currentAnchorPackage = null
+        currentAnchorViewId = null
+        if (currentTargetBounds != null) {
+            currentTargetBounds = null
+            notifyState()
+        }
+    }
+
+    /**
+     * <1ms fast-path: refreshes the already-tracked AccessibilityNodeInfo directly without
+     * traversing the whole view tree. Returns true if the anchor is still valid & visible on screen.
+     */
+    private fun fastRefreshCachedAnchor(): Boolean {
+        val cached = cachedAnchorNode ?: return false
+        return try {
+            if (!cached.refresh() || !cached.isEditable || !cached.isVisibleToUser || !cached.isEnabled) {
+                false
+            } else {
+                val visibleRect = computeVisibleEditableRect(cached) ?: return false
+                if (visibleRect != currentTargetBounds) {
+                    currentTargetBounds = visibleRect
+                    notifyState()
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun updateKeyboardVisibility() {
@@ -184,43 +279,40 @@ class VoiceAccessibilityService : AccessibilityService() {
             Log.d(TAG, "Keyboard visibility -> $imeNowVisible (savedCursor=$savedCursorStart..$savedCursorEnd)")
 
             if (imeNowVisible) {
-                currentTargetBounds = null
-                notifyState()
+                hideAnchorImmediately()
             } else {
                 // Sync immediately and again after keyboard slide-down animation finishes
                 syncTargetEditableBounds()
-                mainHandler.postDelayed({ syncTargetEditableBounds() }, 220L)
-                mainHandler.postDelayed({ syncTargetEditableBounds() }, 450L)
+                mainHandler.postDelayed({ syncTargetEditableBounds() }, 180L)
+                mainHandler.postDelayed({ syncTargetEditableBounds() }, 360L)
             }
         }
     }
 
     private fun syncTargetEditableBounds() {
         if (isKeyboardVisible) {
-            if (currentTargetBounds != null) {
-                currentTargetBounds = null
-                notifyState()
-            }
+            hideAnchorImmediately()
             return
         }
 
         val target = findTargetEditableNode()
         val newBounds: Rect? = if (target != null) {
-            try {
-                val visibleRect = computeVisibleEditableRect(target)
-                if (visibleRect != null) {
-                    currentAnchorPackage = target.packageName?.toString()
-                    currentAnchorViewId = target.viewIdResourceName
-                    visibleRect
-                } else {
-                    currentAnchorPackage = null
-                    currentAnchorViewId = null
-                    null
-                }
-            } finally {
+            val visibleRect = computeVisibleEditableRect(target)
+            if (visibleRect != null) {
+                clearCachedAnchor()
+                cachedAnchorNode = target // retain ownership for <1ms fast-path refresh
+                currentAnchorPackage = target.packageName?.toString()
+                currentAnchorViewId = target.viewIdResourceName
+                visibleRect
+            } else {
                 target.recycle()
+                clearCachedAnchor()
+                currentAnchorPackage = null
+                currentAnchorViewId = null
+                null
             }
         } else {
+            clearCachedAnchor()
             currentAnchorPackage = null
             currentAnchorViewId = null
             null
@@ -235,8 +327,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     private fun notifyState() {
         val kb = isKeyboardVisible
         val rectCopy = currentTargetBounds?.let { Rect(it) }
-        mainHandler.post {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             stateListener?.invoke(kb, rectCopy)
+        } else {
+            mainHandler.post {
+                stateListener?.invoke(kb, rectCopy)
+            }
         }
     }
 
@@ -945,8 +1041,10 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         val rawEditables = mutableListOf<AccessibilityNodeInfo>()
+        val budget = intArrayOf(260)
         for (root in candidateRoots) {
-            collectEditables(root, rawEditables)
+            collectEditables(root, rawEditables, depth = 0, budget = budget)
+            if (budget[0] <= 0) break
         }
 
         val validEditables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
@@ -1015,15 +1113,23 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     private fun collectEditables(
         node: AccessibilityNodeInfo,
-        out: MutableList<AccessibilityNodeInfo>
+        out: MutableList<AccessibilityNodeInfo>,
+        depth: Int,
+        budget: IntArray
     ) {
-        if (node.isEditable && node.isVisibleToUser && node.isEnabled) {
+        if (depth > 22 || budget[0] <= 0) return
+        budget[0]--
+        if (!node.isVisibleToUser) return
+        if (node.isEditable && node.isEnabled) {
             out.add(AccessibilityNodeInfo.obtain(node))
+            // An editable leaf rarely wraps another editable; skip descending into its children
+            return
         }
         val count = node.childCount
         for (i in 0 until count) {
+            if (budget[0] <= 0) break
             val child = node.getChild(i) ?: continue
-            collectEditables(child, out)
+            collectEditables(child, out, depth + 1, budget)
             child.recycle()
         }
     }
