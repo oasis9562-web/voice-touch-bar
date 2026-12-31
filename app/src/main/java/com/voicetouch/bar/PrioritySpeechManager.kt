@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,17 +16,13 @@ import android.speech.SpeechRecognizer
 import android.util.Log
 
 /**
- * Manages Android SpeechRecognizer with priority:
- * 1. Exported Samsung Voice Input RecognitionService (삼성 음성 입력)
- * 2. Exported Google Speech RecognitionService (Google 음성 입력)
- * 3. System default SpeechRecognizer
- *
- * Key reliability fixes (v1.2.0):
- * - Always cancels & destroys SpeechRecognizer immediately after results/error so the microphone
- *   and binder are 100% released before Samsung/Google Keyboard opens.
- * - Uses monotonic sessionId so stale callbacks from previous sessions never corrupt a new hold.
- * - Automatically retries once (after 220ms cleanup delay) on transient BUSY/CLIENT/AUDIO/DISCONNECTED errors.
- * - Skips non-exported RecognitionServices and gracefully falls back from blocked Samsung services to Google.
+ * Manages Android SpeechRecognizer with:
+ * 1. Priority: Exported Samsung Voice Input -> Exported Google Speech -> System Default.
+ * 2. Unlimited continuous hold-to-talk: while the user keeps holding the input box,
+ *    segment completions (onResults) and silence pauses (NO_MATCH / SPEECH_TIMEOUT)
+ *    accumulate text and seamlessly chain into the next listening cycle until release.
+ * 3. Beep suppression on seamless continuation restarts via safe temporary stream mute
+ *    (only muting streams that were not already muted, and always restoring).
  */
 class PrioritySpeechManager(private val context: Context) {
 
@@ -46,11 +43,15 @@ class PrioritySpeechManager(private val context: Context) {
 
     companion object {
         private const val TAG = "PrioritySpeechManager"
-        private const val STOP_TIMEOUT_MS = 1800L
+        private const val STOP_TIMEOUT_MS = 1600L
+        private const val CONTINUATION_DELAY_MS = 80L
         private const val RETRY_DELAY_MS = 220L
+        private const val BEEP_MUTE_DURATION_MS = 380L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var listener: Listener? = null
 
@@ -59,11 +60,20 @@ class PrioritySpeechManager(private val context: Context) {
     private var currentEngineIndex = 0
 
     private var sessionId = 0L
-    private var isListening = false
+    private var isHolding = false
     private var isFinishing = false
-    private var latestPartialText = ""
     private var resultDelivered = false
-    private var retriedCurrentSession = false
+    private var consecutiveTransientErrors = 0
+
+    private val accumulatedText = StringBuilder()
+    private var currentSegmentPartial = ""
+
+    // Track streams we temporarily muted for continuation beep suppression
+    private val tempMutedStreams = mutableSetOf<Int>()
+
+    private val unmuteRunnable = Runnable {
+        restoreMutedStreams()
+    }
 
     private val finishTimeoutRunnable = Runnable {
         if (!resultDelivered && isFinishing) {
@@ -103,7 +113,6 @@ class PrioritySpeechManager(private val context: Context) {
                     samsungServices.add(EngineInfo("삼성 음성 입력", isSamsung = true, isGoogle = false, component = comp))
                 }
                 lower.contains("google") -> {
-                    // Prefer com.google.android.tts / com.google.android.as over legacy quicksearchbox
                     googleServices.add(EngineInfo("Google 음성 입력", isSamsung = false, isGoogle = true, component = comp))
                 }
                 else -> {
@@ -155,28 +164,32 @@ class PrioritySpeechManager(private val context: Context) {
             sessionId++
             val mySession = sessionId
             listener = callback
-            latestPartialText = ""
+            accumulatedText.clear()
+            currentSegmentPartial = ""
             resultDelivered = false
             isFinishing = false
-            isListening = true
-            retriedCurrentSession = false
+            isHolding = true
+            consecutiveTransientErrors = 0
             mainHandler.removeCallbacks(finishTimeoutRunnable)
 
-            // Ensure any previous recognizer is completely torn down first
             destroyRecognizer()
             if (engines.isEmpty()) refreshEngines()
             currentEngineIndex = 0
 
-            startWithCurrentEngine(mySession)
+            startCycle(mySession, isContinuation = false)
         }
     }
 
-    private fun startWithCurrentEngine(mySession: Long) {
-        if (mySession != sessionId || resultDelivered) return
+    private fun startCycle(mySession: Long, isContinuation: Boolean) {
+        if (mySession != sessionId || resultDelivered || !isHolding) return
 
         destroyRecognizer()
         val engine = engines.getOrNull(currentEngineIndex)
-        Log.d(TAG, "Starting session=$mySession engine=${engine?.label} (${engine?.component})")
+        Log.d(TAG, "Starting cycle session=$mySession cont=$isContinuation engine=${engine?.label}")
+
+        if (isContinuation) {
+            suppressBeepBriefly()
+        }
 
         val recognizer = try {
             if (engine?.component != null) {
@@ -188,7 +201,7 @@ class PrioritySpeechManager(private val context: Context) {
             Log.w(TAG, "createSpeechRecognizer failed for ${engine?.component}: ${e.message}")
             markEngineFailed(engine)
             if (advanceEngine()) {
-                startWithCurrentEngine(mySession)
+                startCycle(mySession, isContinuation)
                 return
             }
             SpeechRecognizer.createSpeechRecognizer(context)
@@ -198,13 +211,14 @@ class PrioritySpeechManager(private val context: Context) {
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (mySession != sessionId) return
+                consecutiveTransientErrors = 0
                 listener?.onReady()
             }
 
             override fun onBeginningOfSpeech() {}
 
             override fun onRmsChanged(rmsdB: Float) {
-                if (mySession != sessionId || !isListening) return
+                if (mySession != sessionId || !isHolding) return
                 listener?.onRmsChanged(rmsdB)
             }
 
@@ -214,62 +228,78 @@ class PrioritySpeechManager(private val context: Context) {
 
             override fun onError(error: Int) {
                 if (mySession != sessionId) return
-                Log.w(TAG, "onError=$error session=$mySession engine=${engine?.label} finishing=$isFinishing partial='$latestPartialText'")
+                Log.w(TAG, "onError=$error session=$mySession holding=$isHolding finishing=$isFinishing")
                 mainHandler.removeCallbacks(finishTimeoutRunnable)
-
-                // Always tear down recognizer immediately on error to release mic/binder
                 destroyRecognizer()
 
-                // If user already released and we have partial text, commit it instead of showing an error!
-                if (isFinishing && latestPartialText.isNotBlank()) {
-                    deliverText(mySession, latestPartialText)
+                // User already released finger -> commit whatever was accumulated or partial!
+                if (isFinishing) {
+                    appendSegment(currentSegmentPartial)
+                    currentSegmentPartial = ""
+                    val total = accumulatedText.toString().trim()
+                    if (total.isNotEmpty()) {
+                        deliverText(mySession, total)
+                    } else if (!resultDelivered) {
+                        resultDelivered = true
+                        isHolding = false
+                        isFinishing = false
+                        restoreMutedStreams()
+                        listener?.onError(formatErrorMessage(error))
+                    }
                     return
                 }
 
-                // If Samsung (or non-default) engine is blocked by permission/unavailable, mark failed & fallback
+                // User is STILL HOLDING: silence/no-match should NEVER cut off recording!
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    if (currentSegmentPartial.isNotBlank()) {
+                        appendSegment(currentSegmentPartial)
+                        currentSegmentPartial = ""
+                        listener?.onPartialText(accumulatedText.toString())
+                    }
+                    scheduleNextContinuation(mySession, CONTINUATION_DELAY_MS)
+                    return
+                }
+
+                // Blocked/unsupported engine -> mark failed and switch to fallback
                 val isPermanentEngineError = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
                     error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                     error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
                 if (isPermanentEngineError && engine?.component != null) {
                     markEngineFailed(engine)
-                    if (!isFinishing && advanceEngine()) {
-                        mainHandler.postDelayed({ startWithCurrentEngine(mySession) }, 120L)
+                    if (advanceEngine()) {
+                        scheduleNextContinuation(mySession, 120L)
                         return
                     }
                 }
 
-                // Transient busy/client/audio/disconnected errors (common right after keyboard dismiss):
-                // Retry ONCE after a short cleanup delay before failing!
+                // Transient error while holding -> retry cleanly up to 2 times
                 val isTransientError = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                     error == SpeechRecognizer.ERROR_CLIENT ||
                     error == SpeechRecognizer.ERROR_AUDIO ||
                     error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
-                if (isTransientError && !isFinishing && !retriedCurrentSession) {
-                    retriedCurrentSession = true
-                    Log.i(TAG, "Transient error=$error; retrying session=$mySession in ${RETRY_DELAY_MS}ms")
-                    mainHandler.postDelayed({
-                        if (mySession == sessionId && isListening && !resultDelivered) {
-                            startWithCurrentEngine(mySession)
-                        }
-                    }, RETRY_DELAY_MS)
+                if (isTransientError && consecutiveTransientErrors < 2) {
+                    consecutiveTransientErrors++
+                    scheduleNextContinuation(mySession, RETRY_DELAY_MS)
+                    return
+                }
+                if (isTransientError && advanceEngine()) {
+                    consecutiveTransientErrors = 0
+                    scheduleNextContinuation(mySession, 150L)
                     return
                 }
 
-                // If retry still failed on a specific engine, try next engine in priority list
-                if (isTransientError && !isFinishing && advanceEngine()) {
-                    retriedCurrentSession = false
-                    mainHandler.postDelayed({
-                        if (mySession == sessionId && isListening && !resultDelivered) {
-                            startWithCurrentEngine(mySession)
-                        }
-                    }, 150L)
+                // Unrecoverable error: if we already have accumulated speech, deliver it instead of losing it
+                val fallbackTotal = combinedTranscript()
+                if (fallbackTotal.isNotBlank()) {
+                    deliverText(mySession, fallbackTotal)
                     return
                 }
 
                 if (!resultDelivered) {
                     resultDelivered = true
-                    isListening = false
+                    isHolding = false
                     isFinishing = false
+                    restoreMutedStreams()
                     listener?.onError(formatErrorMessage(error))
                 }
             }
@@ -280,15 +310,29 @@ class PrioritySpeechManager(private val context: Context) {
                 destroyRecognizer()
 
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()?.trim().orEmpty()
-                val finalText = text.ifBlank { latestPartialText }
-                if (finalText.isNotBlank()) {
-                    deliverText(mySession, finalText)
-                } else if (!resultDelivered) {
-                    resultDelivered = true
-                    isListening = false
-                    isFinishing = false
-                    listener?.onError("음성이 인식되지 않았습니다")
+                val segment = matches?.firstOrNull()?.trim().orEmpty().ifBlank { currentSegmentPartial }
+                appendSegment(segment)
+                currentSegmentPartial = ""
+
+                val total = accumulatedText.toString().trim()
+
+                if (isFinishing || !isHolding) {
+                    // User released finger -> finalize all accumulated text!
+                    if (total.isNotEmpty()) {
+                        deliverText(mySession, total)
+                    } else if (!resultDelivered) {
+                        resultDelivered = true
+                        isHolding = false
+                        isFinishing = false
+                        restoreMutedStreams()
+                        listener?.onError("음성이 인식되지 않았습니다")
+                    }
+                } else {
+                    // User is STILL HOLDING -> keep live preview updated and chain next cycle!
+                    if (total.isNotEmpty()) {
+                        listener?.onPartialText(total)
+                    }
+                    scheduleNextContinuation(mySession, CONTINUATION_DELAY_MS)
                 }
             }
 
@@ -297,8 +341,11 @@ class PrioritySpeechManager(private val context: Context) {
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val partial = matches?.firstOrNull()?.trim().orEmpty()
                 if (partial.isNotBlank()) {
-                    latestPartialText = partial
-                    listener?.onPartialText(partial)
+                    currentSegmentPartial = partial
+                    val combined = combinedTranscript()
+                    if (combined.isNotBlank()) {
+                        listener?.onPartialText(combined)
+                    }
                 }
             }
 
@@ -312,8 +359,8 @@ class PrioritySpeechManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 8000L)
         }
 
         try {
@@ -323,22 +370,47 @@ class PrioritySpeechManager(private val context: Context) {
             destroyRecognizer()
             markEngineFailed(engine)
             if (advanceEngine()) {
-                mainHandler.postDelayed({ startWithCurrentEngine(mySession) }, 120L)
+                scheduleNextContinuation(mySession, 120L)
             } else {
-                resultDelivered = true
-                isListening = false
-                listener?.onError("음성 인식을 시작할 수 없습니다")
+                val total = combinedTranscript()
+                if (total.isNotBlank()) {
+                    deliverText(mySession, total)
+                } else {
+                    resultDelivered = true
+                    isHolding = false
+                    restoreMutedStreams()
+                    listener?.onError("음성 인식을 시작할 수 없습니다")
+                }
             }
         }
     }
 
+    private fun scheduleNextContinuation(mySession: Long, delayMs: Long) {
+        mainHandler.postDelayed({
+            if (mySession == sessionId && isHolding && !isFinishing && !resultDelivered) {
+                startCycle(mySession, isContinuation = true)
+            }
+        }, delayMs)
+    }
+
+    /**
+     * Called when the user lifts their finger. Stops the active cycle and commits all accumulated text.
+     */
     fun stopAndCommit() {
         mainHandler.post {
-            if (!isListening || resultDelivered) return@post
+            if (resultDelivered) return@post
+            isHolding = false
             isFinishing = true
-            isListening = false
+
+            val active = speechRecognizer
+            if (active == null) {
+                // Between continuation cycles -> commit accumulated text right away!
+                deliverFinalOrError()
+                return@post
+            }
+
             try {
-                speechRecognizer?.stopListening()
+                active.stopListening()
             } catch (_: Exception) {
             }
             mainHandler.removeCallbacks(finishTimeoutRunnable)
@@ -349,12 +421,14 @@ class PrioritySpeechManager(private val context: Context) {
     fun cancel() {
         mainHandler.post {
             sessionId++
-            isListening = false
+            isHolding = false
             isFinishing = false
             resultDelivered = true
-            latestPartialText = ""
+            accumulatedText.clear()
+            currentSegmentPartial = ""
             mainHandler.removeCallbacks(finishTimeoutRunnable)
             destroyRecognizer()
+            restoreMutedStreams()
         }
     }
 
@@ -363,15 +437,36 @@ class PrioritySpeechManager(private val context: Context) {
         listener = null
     }
 
+    private fun appendSegment(segment: String) {
+        val clean = segment.trim()
+        if (clean.isEmpty()) return
+        if (accumulatedText.isNotEmpty() && !accumulatedText.last().isWhitespace()) {
+            accumulatedText.append(' ')
+        }
+        accumulatedText.append(clean)
+    }
+
+    private fun combinedTranscript(): String {
+        val base = accumulatedText.toString().trim()
+        val partial = currentSegmentPartial.trim()
+        return when {
+            base.isEmpty() -> partial
+            partial.isEmpty() -> base
+            else -> "$base $partial"
+        }
+    }
+
     private fun deliverFinalOrError() {
         if (resultDelivered) return
         destroyRecognizer()
-        if (latestPartialText.isNotBlank()) {
-            deliverText(sessionId, latestPartialText)
+        val total = combinedTranscript()
+        if (total.isNotBlank()) {
+            deliverText(sessionId, total)
         } else {
             resultDelivered = true
+            isHolding = false
             isFinishing = false
-            isListening = false
+            restoreMutedStreams()
             listener?.onError("음성이 인식되지 않았습니다")
         }
     }
@@ -379,12 +474,44 @@ class PrioritySpeechManager(private val context: Context) {
     private fun deliverText(mySession: Long, text: String) {
         if (mySession != sessionId || resultDelivered) return
         resultDelivered = true
-        isListening = false
+        isHolding = false
         isFinishing = false
         mainHandler.removeCallbacks(finishTimeoutRunnable)
-        // Always release recognizer immediately so microphone is free before keyboard opens
         destroyRecognizer()
-        listener?.onFinalText(text)
+        restoreMutedStreams()
+        listener?.onFinalText(text.trim())
+    }
+
+    private fun suppressBeepBriefly() {
+        val streams = intArrayOf(
+            AudioManager.STREAM_MUSIC,
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_SYSTEM
+        )
+        for (stream in streams) {
+            try {
+                if (!audioManager.isStreamMute(stream)) {
+                    audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    tempMutedStreams.add(stream)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        mainHandler.removeCallbacks(unmuteRunnable)
+        mainHandler.postDelayed(unmuteRunnable, BEEP_MUTE_DURATION_MS)
+    }
+
+    private fun restoreMutedStreams() {
+        mainHandler.removeCallbacks(unmuteRunnable)
+        if (tempMutedStreams.isEmpty()) return
+        val toRestore = tempMutedStreams.toList()
+        tempMutedStreams.clear()
+        for (stream in toRestore) {
+            try {
+                audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun markEngineFailed(engine: EngineInfo?) {

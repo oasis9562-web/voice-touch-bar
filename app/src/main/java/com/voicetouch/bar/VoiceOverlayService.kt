@@ -83,6 +83,7 @@ class VoiceOverlayService : Service() {
     private var waveformPanel: LinearLayout? = null
     private var waveformView: WaveformView? = null
     private var tvRecordingStatus: TextView? = null
+    private var tvElapsedTimer: TextView? = null
     private var tvPartialTranscript: TextView? = null
     private var tvSwipeCancelHint: TextView? = null
 
@@ -92,12 +93,24 @@ class VoiceOverlayService : Service() {
     private var isHoldingForVoice = false
     private var isCancelZone = false
     private var downRawY = 0f
+    private var recordingStartMs = 0L
 
     private val holdTriggerDelayMs = 120L
     private val cancelSwipeThresholdDp = 95f
 
     private val startHoldRunnable = Runnable {
         beginVoiceRecording()
+    }
+
+    private val elapsedTimerRunnable = object : Runnable {
+        override fun run() {
+            if (!isHoldingForVoice) return
+            val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).coerceAtLeast(0L)
+            val mins = elapsedSec / 60L
+            val secs = elapsedSec % 60L
+            tvElapsedTimer?.text = String.format("%02d:%02d", mins, secs)
+            mainHandler.postDelayed(this, 500L)
+        }
     }
 
     override fun onCreate() {
@@ -243,6 +256,7 @@ class VoiceOverlayService : Service() {
         waveformPanel = hud.findViewById(R.id.waveformPanel)
         waveformView = hud.findViewById(R.id.waveformView)
         tvRecordingStatus = hud.findViewById(R.id.tvRecordingStatus)
+        tvElapsedTimer = hud.findViewById(R.id.tvElapsedTimer)
         tvPartialTranscript = hud.findViewById(R.id.tvPartialTranscript)
         tvSwipeCancelHint = hud.findViewById(R.id.tvSwipeCancelHint)
 
@@ -412,11 +426,17 @@ class VoiceOverlayService : Service() {
             else -> "음성 입력"
         }
         tvRecordingStatus?.text = "[$engineTag] 듣고 있어요... 손을 떼면 입력 후 키보드가 열립니다"
+        tvElapsedTimer?.text = "00:00"
+        tvElapsedTimer?.setTextColor(Color.parseColor("#38BDF8"))
         tvPartialTranscript?.text = "말씀하세요..."
         tvSwipeCancelHint?.visibility = View.VISIBLE
         tvSwipeCancelHint?.text = "↑ 위로 밀면 취소"
         waveformView?.setCancelMode(false)
         waveformView?.startAnimation()
+
+        recordingStartMs = System.currentTimeMillis()
+        mainHandler.removeCallbacks(elapsedTimerRunnable)
+        mainHandler.postDelayed(elapsedTimerRunnable, 500L)
 
         // Snapshot current EditText & cursor position for real-time live streaming
         VoiceAccessibilityService.instance?.beginLiveDictation()
@@ -480,10 +500,12 @@ class VoiceOverlayService : Service() {
         if (cancel) {
             waveformPanel?.setBackgroundResource(R.drawable.bg_voice_bar_cancel)
             tvRecordingStatus?.text = "손을 떼면 녹음이 취소됩니다"
+            tvElapsedTimer?.setTextColor(Color.parseColor("#FCA5A5"))
             tvSwipeCancelHint?.text = "취소 영역"
         } else {
             waveformPanel?.setBackgroundResource(R.drawable.bg_voice_bar_active)
             tvRecordingStatus?.text = "듣고 있어요... 손을 떼면 입력 후 키보드가 열립니다"
+            tvElapsedTimer?.setTextColor(Color.parseColor("#38BDF8"))
             tvSwipeCancelHint?.text = "↑ 위로 밀면 취소"
         }
     }
@@ -491,6 +513,7 @@ class VoiceOverlayService : Service() {
     private fun hideWaveformHud() {
         isHoldingForVoice = false
         isCancelZone = false
+        mainHandler.removeCallbacks(elapsedTimerRunnable)
         waveformView?.stopAnimation()
         waveformHudView?.visibility = View.GONE
         syncTouchAnchorWindow()
