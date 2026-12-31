@@ -62,6 +62,15 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var savedCursorEnd: Int = -1
     private var hasSavedCursor: Boolean = false
 
+    // Currently anchored input box identity (prevents jumping from top search bar to bottom inputs on scroll)
+    private var currentAnchorPackage: String? = null
+    private var currentAnchorViewId: String? = null
+
+    // Monotonic generation counter to cancel stale delayed paste/verification callbacks
+    private var insertGeneration: Long = 0L
+    @Volatile
+    private var lastTextChangedTimeMs: Long = 0L
+
     // Live real-time dictation session state
     private var isLiveSessionActive: Boolean = false
     private var livePrefix: String = ""
@@ -106,6 +115,12 @@ class VoiceAccessibilityService : AccessibilityService() {
                 scheduleBoundsSync(100L)
             }
 
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                if (!isKeyboardVisible && !isLiveSessionActive) {
+                    scheduleBoundsSync(80L)
+                }
+            }
+
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (!isKeyboardVisible && !isLiveSessionActive) {
                     scheduleBoundsSync(140L)
@@ -118,7 +133,16 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
             }
 
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                lastTextChangedTimeMs = android.os.SystemClock.uptimeMillis()
+                if (!isLiveSessionActive) {
+                    captureCursorFromNode(event.source, event.packageName?.toString())
+                    if (!isKeyboardVisible) {
+                        scheduleBoundsSync(100L)
+                    }
+                }
+            }
+
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 if (!isLiveSessionActive) {
@@ -183,17 +207,22 @@ class VoiceAccessibilityService : AccessibilityService() {
         val target = findTargetEditableNode()
         val newBounds: Rect? = if (target != null) {
             try {
-                val rect = Rect()
-                target.getBoundsInScreen(rect)
-                if (rect.width() >= 48 && rect.height() >= 24 && rect.top >= 0 && rect.left >= 0) {
-                    rect
+                val visibleRect = computeVisibleEditableRect(target)
+                if (visibleRect != null) {
+                    currentAnchorPackage = target.packageName?.toString()
+                    currentAnchorViewId = target.viewIdResourceName
+                    visibleRect
                 } else {
+                    currentAnchorPackage = null
+                    currentAnchorViewId = null
                     null
                 }
             } finally {
                 target.recycle()
             }
         } else {
+            currentAnchorPackage = null
+            currentAnchorViewId = null
             null
         }
 
@@ -405,14 +434,23 @@ class VoiceAccessibilityService : AccessibilityService() {
             return false
         }
 
+        val myGen = ++insertGeneration
+
         try {
             val targetPkg = target.packageName?.toString()
             val targetId = target.viewIdResourceName
 
-            val (prefix, suffix, needsLeadingSpace, rawStart, rawEnd) = if (isLiveSessionActive) {
-                Quintuple(livePrefix, liveSuffix, liveNeedsLeadingSpace, liveOriginalCursorStart, liveOriginalCursorEnd)
+            val (prefix, suffix, needsLeadingSpace, rawStart, rawEnd, originalText) = if (isLiveSessionActive) {
+                Sextuple(
+                    livePrefix,
+                    liveSuffix,
+                    liveNeedsLeadingSpace,
+                    liveOriginalCursorStart,
+                    liveOriginalCursorEnd,
+                    liveOriginalText
+                )
             } else {
-                val currentText = extractRealText(target)
+                val currentText = extractNodeTextDeep(target)
                 val sameFieldAsSaved = hasSavedCursor &&
                     targetPkg == lastPackageName &&
                     (lastViewId == null || targetId == null || lastViewId == targetId)
@@ -428,12 +466,13 @@ class VoiceAccessibilityService : AccessibilityService() {
                     }
                     else -> currentText.length to currentText.length
                 }
-                Quintuple(
+                Sextuple(
                     currentText.substring(0, s),
                     currentText.substring(e),
                     s > 0 && !currentText[s - 1].isWhitespace(),
                     s,
-                    e
+                    e,
+                    currentText
                 )
             }
 
@@ -448,26 +487,10 @@ class VoiceAccessibilityService : AccessibilityService() {
 
             val newText = prefix + finalInsertion + suffix
             val newCursorPos = prefix.length + finalInsertion.length
+            val alreadyInOriginal = originalText.contains(textToInsert)
 
             val targetBounds = Rect()
             target.getBoundsInScreen(targetBounds)
-
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-
-            val setArgs = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
-            }
-            val setResult = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
-
-            // Verify whether ACTION_SET_TEXT actually modified the field (WebView/React/Antigravity
-            // often return true while silently ignoring ACTION_SET_TEXT before focus/click).
-            val verifiedNativeInsert = if (setResult) {
-                target.refresh()
-                val actualAfter = extractRealText(target)
-                actualAfter == newText || actualAfter.contains(textToInsert)
-            } else {
-                false
-            }
 
             lastPackageName = targetPkg
             lastViewId = targetId
@@ -475,53 +498,138 @@ class VoiceAccessibilityService : AccessibilityService() {
             savedCursorEnd = newCursorPos
             hasSavedCursor = true
 
-            if (verifiedNativeInsert) {
-                // Native EditText (e.g. KakaoTalk): open Samsung/Google keyboard immediately
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                applySelection(target, newCursorPos)
+            val actionStartMs = android.os.SystemClock.uptimeMillis()
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    try {
-                        softKeyboardController.showMode = SHOW_MODE_AUTO
-                    } catch (_: Exception) {
-                    }
-                }
+            val setArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
+            }
+            val setResult = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
 
+            // Fast synchronous verification for native EditText (e.g. KakaoTalk)
+            val verifiedSync = if (setResult) {
+                target.refresh()
+                val actualAfter = extractNodeTextDeep(target)
+                actualAfter == newText || (!alreadyInOriginal && actualAfter.contains(textToInsert))
+            } else {
+                false
+            }
+
+            if (verifiedSync) {
+                finishNativeInsert(target, newCursorPos)
+                return true
+            }
+
+            if (setResult) {
+                // WebView / React / Chromium often applies ACTION_SET_TEXT asynchronously across IPC.
+                // Wait briefly and re-verify before falling back to ACTION_PASTE so we NEVER double-insert.
+                val boundsCopy = Rect(targetBounds)
                 mainHandler.postDelayed({
+                    if (myGen != insertGeneration) return@postDelayed
                     val refreshed = findTargetEditableNode()
+                    var verifiedAsync = lastTextChangedTimeMs >= actionStartMs
                     if (refreshed != null) {
                         try {
-                            applySelection(refreshed, newCursorPos)
+                            val actualAfter = extractNodeTextDeep(refreshed)
+                            if (actualAfter == newText || (!alreadyInOriginal && actualAfter.contains(textToInsert))) {
+                                verifiedAsync = true
+                            }
+                            if (verifiedAsync) {
+                                finishNativeInsert(refreshed, newCursorPos)
+                                return@postDelayed
+                            }
                         } finally {
                             refreshed.recycle()
                         }
                     }
-                }, 160L)
+                    if (!verifiedAsync) {
+                        triggerUniversalPasteFallback(
+                            myGen,
+                            boundsCopy,
+                            finalInsertion,
+                            rawStart,
+                            rawEnd,
+                            newCursorPos,
+                            alreadyInOriginal
+                        )
+                    }
+                }, 120L)
                 return true
             }
 
-            // Universal fallback for WebView / React / PWA / Antigravity / Chrome / custom editors:
-            // 1. Activate & focus the input box via click + real tap gesture (opens keyboard & editor)
-            // 2. Paste via clipboard ACTION_PASTE once focused (triggers standard onPaste/onChange)
-            Log.i(TAG, "ACTION_SET_TEXT unverified/rejected; switching to universal focus+paste fallback")
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            if (targetBounds.width() > 0 && targetBounds.height() > 0) {
-                dispatchTapGesture(targetBounds.centerX().toFloat(), targetBounds.centerY().toFloat())
-            }
-            activateAndPasteUniversal(finalInsertion, rawStart, rawEnd, newCursorPos)
+            // ACTION_SET_TEXT returned false immediately -> use universal focus+paste fallback
+            triggerUniversalPasteFallback(
+                myGen,
+                Rect(targetBounds),
+                finalInsertion,
+                rawStart,
+                rawEnd,
+                newCursorPos,
+                alreadyInOriginal
+            )
             return true
         } finally {
             target.recycle()
         }
     }
 
-    private fun activateAndPasteUniversal(
+    private fun finishNativeInsert(target: AccessibilityNodeInfo, newCursorPos: Int) {
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        applySelection(target, newCursorPos)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                softKeyboardController.showMode = SHOW_MODE_AUTO
+            } catch (_: Exception) {
+            }
+        }
+
+        mainHandler.postDelayed({
+            val refreshed = findTargetEditableNode()
+            if (refreshed != null) {
+                try {
+                    applySelection(refreshed, newCursorPos)
+                } finally {
+                    refreshed.recycle()
+                }
+            }
+        }, 160L)
+    }
+
+    private fun triggerUniversalPasteFallback(
+        gen: Long,
+        targetBounds: Rect,
         textToPaste: String,
         selStart: Int,
         selEnd: Int,
-        expectedCursorPos: Int
+        expectedCursorPos: Int,
+        alreadyInOriginal: Boolean
+    ) {
+        if (gen != insertGeneration) return
+        Log.i(TAG, "ACTION_SET_TEXT unverified/rejected; switching to universal focus+paste fallback")
+        val target = findTargetEditableNode()
+        if (target != null) {
+            try {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } finally {
+                target.recycle()
+            }
+        }
+        if (targetBounds.width() > 0 && targetBounds.height() > 0) {
+            dispatchTapGesture(targetBounds.centerX().toFloat(), targetBounds.centerY().toFloat())
+        }
+        activateAndPasteUniversal(gen, textToPaste, selStart, selEnd, expectedCursorPos, alreadyInOriginal)
+    }
+
+    private fun activateAndPasteUniversal(
+        gen: Long,
+        textToPaste: String,
+        selStart: Int,
+        selEnd: Int,
+        expectedCursorPos: Int,
+        alreadyInOriginal: Boolean
     ) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val prevClip = try {
@@ -536,7 +644,13 @@ class VoiceAccessibilityService : AccessibilityService() {
             return
         }
 
+        val trimmedTarget = textToPaste.trim()
+
         fun attemptPaste(retryRemaining: Int) {
+            if (gen != insertGeneration) {
+                restoreClipboardDelayed(cm, prevClip, 300L)
+                return
+            }
             val focused = findTargetEditableNode()
             if (focused == null) {
                 if (retryRemaining > 0) {
@@ -548,7 +662,14 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
 
             try {
-                val beforeText = extractRealText(focused)
+                val beforeText = extractNodeTextDeep(focused)
+                // Guard: if text was already inserted asynchronously, never paste a duplicate!
+                if (!alreadyInOriginal && trimmedTarget.isNotEmpty() && beforeText.contains(trimmedTarget)) {
+                    applySelection(focused, expectedCursorPos)
+                    restoreClipboardDelayed(cm, prevClip, 500L)
+                    return
+                }
+
                 focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
                 if (selStart in 0..beforeText.length && selEnd in selStart..beforeText.length) {
@@ -560,13 +681,22 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
 
                 val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                focused.refresh()
-                val afterText = extractRealText(focused)
-                val verified = pasted && (afterText != beforeText || afterText.contains(textToPaste.trim()))
-
-                if (verified) {
-                    applySelection(focused, expectedCursorPos)
-                    restoreClipboardDelayed(cm, prevClip, 500L)
+                if (pasted) {
+                    // CRITICAL: Once ACTION_PASTE is accepted by Android/WebView, NEVER call it again.
+                    // WebView/React updates the A11y tree asynchronously, so retrying on stale refresh
+                    // caused 2x-3x duplicate pastes.
+                    mainHandler.postDelayed({
+                        if (gen != insertGeneration) return@postDelayed
+                        val afterNode = findTargetEditableNode()
+                        if (afterNode != null) {
+                            try {
+                                applySelection(afterNode, expectedCursorPos)
+                            } finally {
+                                afterNode.recycle()
+                            }
+                        }
+                    }, 180L)
+                    restoreClipboardDelayed(cm, prevClip, 600L)
                 } else if (retryRemaining > 0) {
                     mainHandler.postDelayed({ attemptPaste(retryRemaining - 1) }, 220L)
                 } else {
@@ -607,12 +737,13 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
     }
 
-    private data class Quintuple<A, B, C, D, E>(
+    private data class Sextuple<A, B, C, D, E, F>(
         val first: A,
         val second: B,
         val third: C,
         val fourth: D,
-        val fifth: E
+        val fifth: E,
+        val sixth: F
     )
 
     /**
@@ -621,8 +752,7 @@ class VoiceAccessibilityService : AccessibilityService() {
     fun focusEditableAndShowKeyboard(): Boolean {
         val target = findTargetEditableNode() ?: return false
         return try {
-            val bounds = Rect()
-            target.getBoundsInScreen(bounds)
+            val bounds = computeVisibleEditableRect(target) ?: Rect().also { target.getBoundsInScreen(it) }
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (bounds.width() > 0 && bounds.height() > 0) {
@@ -659,6 +789,36 @@ class VoiceAccessibilityService : AccessibilityService() {
         return text
     }
 
+    /**
+     * Extracts text from native EditText or WebView/React contenteditable nodes
+     * (where text may live in child span/text nodes instead of the root editable node).
+     */
+    private fun extractNodeTextDeep(node: AccessibilityNodeInfo): String {
+        val direct = extractRealText(node)
+        if (direct.isNotEmpty() || node.childCount == 0) return direct
+
+        val sb = StringBuilder()
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 4 || sb.length > 2000) return
+            val count = n.childCount
+            for (i in 0 until count) {
+                val child = n.getChild(i) ?: continue
+                try {
+                    val t = extractRealText(child)
+                    if (t.isNotEmpty()) {
+                        sb.append(t)
+                    } else if (child.childCount > 0) {
+                        walk(child, depth + 1)
+                    }
+                } finally {
+                    child.recycle()
+                }
+            }
+        }
+        walk(node, 0)
+        return sb.toString()
+    }
+
     private fun applySelection(node: AccessibilityNodeInfo, pos: Int) {
         val textLen = extractRealText(node).length
         val safePos = pos.coerceIn(0, textLen)
@@ -669,35 +829,85 @@ class VoiceAccessibilityService : AccessibilityService() {
         node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
     }
 
-    private fun pasteFallback(
-        target: AccessibilityNodeInfo,
-        text: String,
-        selStart: Int,
-        selEnd: Int
-    ): Boolean {
-        return try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val prevClip = cm.primaryClip
-            cm.setPrimaryClip(ClipData.newPlainText("voicetouch", text))
-            val selArgs = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selStart)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
+    /**
+     * Returns the genuinely visible on-screen Rect of an editable node, or null if it is
+     * off-screen, clipped out by a scrolled parent container, too small, or a full-screen container.
+     */
+    private fun computeVisibleEditableRect(node: AccessibilityNodeInfo): Rect? {
+        val dm = resources.displayMetrics
+        val screenWidth = dm.widthPixels
+        val screenHeight = dm.heightPixels
+        if (screenWidth <= 0 || screenHeight <= 0) return null
+
+        val rawRect = Rect()
+        node.getBoundsInScreen(rawRect)
+        if (rawRect.width() < 48 || rawRect.height() < 24) return null
+        if (rawRect.height() > (screenHeight * 0.65f).toInt()) return null
+
+        val visible = Rect(rawRect)
+        val screenRect = Rect(0, 0, screenWidth, screenHeight)
+        if (!visible.intersect(screenRect)) return null
+
+        // Intersect with owning window bounds
+        try {
+            val win = node.window
+            if (win != null) {
+                val winRect = Rect()
+                win.getBoundsInScreen(winRect)
+                if (winRect.width() > 0 && winRect.height() > 0) {
+                    if (!visible.intersect(winRect)) return null
+                }
             }
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            if (prevClip != null) {
-                mainHandler.postDelayed({
-                    try {
-                        cm.setPrimaryClip(prevClip)
-                    } catch (_: Exception) {
-                    }
-                }, 400L)
-            }
-            pasted
-        } catch (e: Exception) {
-            Log.w(TAG, "Paste fallback failed: ${e.message}")
-            false
+        } catch (_: Exception) {
         }
+
+        // Intersect with scrollable ancestors so scrolled-off WebView/RecyclerView editables are rejected
+        var parent: AccessibilityNodeInfo? = try {
+            node.parent
+        } catch (_: Exception) {
+            null
+        }
+        var depth = 0
+        while (parent != null && depth < 6) {
+            val nextParent = try {
+                parent.parent
+            } catch (_: Exception) {
+                null
+            }
+            try {
+                if (parent.isScrollable) {
+                    val parentRect = Rect()
+                    parent.getBoundsInScreen(parentRect)
+                    if (parentRect.width() > 0 && parentRect.height() > 0) {
+                        if (!visible.intersect(parentRect)) {
+                            nextParent?.recycle()
+                            return null
+                        }
+                    }
+                }
+            } finally {
+                parent.recycle()
+            }
+            parent = nextParent
+            depth++
+        }
+        parent?.recycle()
+
+        // Require at least 50% of the input height and minimum usable touch size to be visible on screen
+        if (visible.width() < 48 || visible.height() < 24) return null
+        if (visible.height() * 2 < rawRect.height()) return null
+        return visible
+    }
+
+    private fun isTopBarPrimaryApp(pkg: String?): Boolean {
+        if (pkg == null) return false
+        return pkg == "com.nhn.android.search" ||
+            pkg == "com.android.chrome" ||
+            pkg == "com.sec.android.app.sbrowser" ||
+            pkg == "com.naver.whale" ||
+            pkg == "org.mozilla.firefox" ||
+            pkg == "com.microsoft.emmx" ||
+            pkg == "com.google.android.googlequicksearchbox"
     }
 
     private fun findTargetEditableNode(): AccessibilityNodeInfo? {
@@ -707,52 +917,94 @@ class VoiceAccessibilityService : AccessibilityService() {
             null
         }
         if (focused != null) {
-            if (focused.isEditable && focused.isVisibleToUser) {
+            if (focused.isEditable && focused.isVisibleToUser && computeVisibleEditableRect(focused) != null) {
                 return focused
             }
             focused.recycle()
         }
 
         val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
-        try {
-            for (win in windows) {
-                if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                    win.root?.let { candidateRoots.add(it) }
-                }
-            }
-        } catch (_: Exception) {
-        }
+        // Prioritize the foreground active application window first
+        rootInActiveWindow?.let { candidateRoots.add(it) }
         if (candidateRoots.isEmpty()) {
-            rootInActiveWindow?.let { candidateRoots.add(it) }
+            try {
+                for (win in windows) {
+                    if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && win.isActive) {
+                        win.root?.let { candidateRoots.add(it) }
+                    }
+                }
+                if (candidateRoots.isEmpty()) {
+                    for (win in windows) {
+                        if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                            win.root?.let { candidateRoots.add(it) }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
         }
 
-        val editables = mutableListOf<AccessibilityNodeInfo>()
+        val rawEditables = mutableListOf<AccessibilityNodeInfo>()
         for (root in candidateRoots) {
-            collectEditables(root, editables)
+            collectEditables(root, rawEditables)
         }
 
-        if (editables.isEmpty()) {
+        val validEditables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        for (node in rawEditables) {
+            val visibleRect = computeVisibleEditableRect(node)
+            if (visibleRect != null) {
+                validEditables.add(node to visibleRect)
+            } else {
+                node.recycle()
+            }
+        }
+
+        if (validEditables.isEmpty()) {
             candidateRoots.forEach { it.recycle() }
             return null
         }
 
         var chosen: AccessibilityNodeInfo? = null
+
+        // 1. Prefer the field the user most recently typed in if still visible on screen
         if (lastPackageName != null && lastViewId != null) {
-            chosen = editables.firstOrNull {
-                it.packageName?.toString() == lastPackageName &&
-                    it.viewIdResourceName == lastViewId
+            chosen = validEditables.firstOrNull { (node, _) ->
+                node.packageName?.toString() == lastPackageName &&
+                    node.viewIdResourceName == lastViewId
+            }?.first
+        }
+
+        // 2. Keep tracking the currently anchored field if it is still visible on screen
+        //    (prevents jumping from Naver's sticky top search bar to a lower input while scrolling)
+        if (chosen == null && currentAnchorPackage != null) {
+            if (currentAnchorViewId != null) {
+                chosen = validEditables.firstOrNull { (node, _) ->
+                    node.packageName?.toString() == currentAnchorPackage &&
+                        node.viewIdResourceName == currentAnchorViewId
+                }?.first
+            } else {
+                val prevRect = currentTargetBounds
+                if (prevRect != null) {
+                    chosen = validEditables.firstOrNull { (node, rect) ->
+                        node.packageName?.toString() == currentAnchorPackage &&
+                            kotlin.math.abs(rect.top - prevRect.top) <= 140
+                    }?.first
+                }
             }
         }
 
+        // 3. Initial selection: top-bar primary apps (Naver, browsers) prefer topmost visible input;
+        //    chat/messaging apps prefer bottommost visible input.
         if (chosen == null) {
-            chosen = editables.maxByOrNull { node ->
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                rect.bottom
+            val activePkg = validEditables.first().first.packageName?.toString()
+            chosen = if (isTopBarPrimaryApp(activePkg)) {
+                validEditables.minByOrNull { (_, rect) -> rect.top }?.first
+            } else {
+                validEditables.maxByOrNull { (_, rect) -> rect.bottom }?.first
             }
         }
 
-        for (node in editables) {
+        for ((node, _) in validEditables) {
             if (node !== chosen) node.recycle()
         }
         for (root in candidateRoots) {

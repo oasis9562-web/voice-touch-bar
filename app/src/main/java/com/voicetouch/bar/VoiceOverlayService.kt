@@ -400,18 +400,24 @@ class VoiceOverlayService : Service() {
         isCancelZone = false
         vibrateShort(25L)
 
-        // Position waveform HUD cleanly right above the target input box
+        // Position waveform HUD cleanly right below top search bars (e.g. Naver) or right above bottom chat bars
         val hud = waveformHudView
         val hudParams = waveformHudParams
         if (hud != null && hudParams != null) {
             val screenHeight = resources.displayMetrics.heightPixels
             val rect = latestTargetRect
-            val bottomOffset = if (rect != null) {
-                (screenHeight - rect.top + dpToPx(12)).coerceIn(dpToPx(64), screenHeight / 2)
+            if (rect != null && rect.top < screenHeight / 3) {
+                hudParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                hudParams.y = (rect.bottom + dpToPx(12)).coerceIn(dpToPx(64), screenHeight / 2)
             } else {
-                dpToPx(84)
+                hudParams.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                val bottomOffset = if (rect != null) {
+                    (screenHeight - rect.top + dpToPx(12)).coerceIn(dpToPx(64), screenHeight / 2)
+                } else {
+                    dpToPx(84)
+                }
+                hudParams.y = bottomOffset
             }
-            hudParams.y = bottomOffset
             hud.visibility = View.VISIBLE
             try {
                 windowManager.updateViewLayout(hud, hudParams)
