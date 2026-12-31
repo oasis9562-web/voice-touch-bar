@@ -17,9 +17,12 @@ import android.view.accessibility.AccessibilityWindowInfo
 /**
  * AccessibilityService responsible for:
  * 1. Detecting soft keyboard (Samsung / Google IME) show & hide events across all apps.
- * 2. Remembering the exact last cursor position when the user edits text and dismisses the keyboard.
- * 3. Inserting recognized speech at the remembered cursor position and immediately popping up
- *    the active system keyboard (Samsung / Google) for quick editing.
+ * 2. Tracking the exact screen bounds (Rect) of the active/bottom editable input box
+ *    so VoiceOverlayService can place an invisible touch anchor directly over it
+ *    (e.g. KakaoTalk's "메시지 입력" box) with zero separate floating bar.
+ * 3. Remembering the exact last cursor position when the user edits text and dismisses the keyboard.
+ * 4. Inserting recognized speech at the remembered cursor position and immediately popping up
+ *    Samsung/Google Keyboard for editing.
  */
 class VoiceAccessibilityService : AccessibilityService() {
 
@@ -34,11 +37,15 @@ class VoiceAccessibilityService : AccessibilityService() {
         var isKeyboardVisible: Boolean = false
             private set
 
-        private var keyboardListener: ((Boolean) -> Unit)? = null
+        @Volatile
+        var currentTargetBounds: Rect? = null
+            private set
 
-        fun setKeyboardVisibilityListener(listener: ((Boolean) -> Unit)?) {
-            keyboardListener = listener
-            listener?.invoke(isKeyboardVisible)
+        private var stateListener: ((keyboardVisible: Boolean, targetBounds: Rect?) -> Unit)? = null
+
+        fun setStateListener(listener: ((keyboardVisible: Boolean, targetBounds: Rect?) -> Unit)?) {
+            stateListener = listener
+            listener?.invoke(isKeyboardVisible, currentTargetBounds?.let { Rect(it) })
         }
 
         fun isServiceRunning(): Boolean = instance != null
@@ -53,15 +60,23 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var savedCursorEnd: Int = -1
     private var hasSavedCursor: Boolean = false
 
+    private var syncScheduled = false
+    private val syncRunnable = Runnable {
+        syncScheduled = false
+        syncTargetEditableBounds()
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         Log.i(TAG, "VoiceAccessibilityService connected")
         updateKeyboardVisibility()
+        scheduleBoundsSync(100L)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         if (instance === this) {
             instance = null
         }
@@ -76,6 +91,13 @@ class VoiceAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOWS_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 updateKeyboardVisibility()
+                scheduleBoundsSync(100L)
+            }
+
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                if (!isKeyboardVisible) {
+                    scheduleBoundsSync(140L)
+                }
             }
 
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
@@ -86,8 +108,24 @@ class VoiceAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 captureCursorFromNode(event.source, event.packageName?.toString())
+                if (!isKeyboardVisible) {
+                    scheduleBoundsSync(100L)
+                }
             }
         }
+    }
+
+    fun requestImmediateBoundsSync() {
+        mainHandler.post {
+            updateKeyboardVisibility()
+            syncTargetEditableBounds()
+        }
+    }
+
+    private fun scheduleBoundsSync(delayMs: Long) {
+        if (syncScheduled) return
+        syncScheduled = true
+        mainHandler.postDelayed(syncRunnable, delayMs)
     }
 
     private fun updateKeyboardVisibility() {
@@ -99,14 +137,61 @@ class VoiceAccessibilityService : AccessibilityService() {
 
         if (imeNowVisible != isKeyboardVisible) {
             if (isKeyboardVisible && !imeNowVisible) {
-                // Keyboard just dismissed: snapshot current focused editable cursor before focus clears
+                // Keyboard just dismissed: snapshot focused editable cursor before focus clears
                 snapshotFocusedEditableCursor()
             }
             isKeyboardVisible = imeNowVisible
-            Log.d(TAG, "Keyboard visibility changed -> $imeNowVisible (savedCursor=$savedCursorStart..$savedCursorEnd)")
-            mainHandler.post {
-                keyboardListener?.invoke(imeNowVisible)
+            Log.d(TAG, "Keyboard visibility -> $imeNowVisible (savedCursor=$savedCursorStart..$savedCursorEnd)")
+
+            if (imeNowVisible) {
+                currentTargetBounds = null
+                notifyState()
+            } else {
+                // Sync immediately and again after keyboard slide-down animation finishes
+                syncTargetEditableBounds()
+                mainHandler.postDelayed({ syncTargetEditableBounds() }, 220L)
+                mainHandler.postDelayed({ syncTargetEditableBounds() }, 450L)
             }
+        }
+    }
+
+    private fun syncTargetEditableBounds() {
+        if (isKeyboardVisible) {
+            if (currentTargetBounds != null) {
+                currentTargetBounds = null
+                notifyState()
+            }
+            return
+        }
+
+        val target = findTargetEditableNode()
+        val newBounds: Rect? = if (target != null) {
+            try {
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                if (rect.width() >= 48 && rect.height() >= 24 && rect.top >= 0 && rect.left >= 0) {
+                    rect
+                } else {
+                    null
+                }
+            } finally {
+                target.recycle()
+            }
+        } else {
+            null
+        }
+
+        if (newBounds != currentTargetBounds) {
+            currentTargetBounds = newBounds
+            notifyState()
+        }
+    }
+
+    private fun notifyState() {
+        val kb = isKeyboardVisible
+        val rectCopy = currentTargetBounds?.let { Rect(it) }
+        mainHandler.post {
+            stateListener?.invoke(kb, rectCopy)
         }
     }
 
@@ -127,7 +212,6 @@ class VoiceAccessibilityService : AccessibilityService() {
                     savedCursorStart = start
                     savedCursorEnd = if (end >= start) end else start
                     hasSavedCursor = true
-                    Log.d(TAG, "Snapshotted cursor on IME hide: $savedCursorStart..$savedCursorEnd pkg=$lastPackageName id=$lastViewId")
                 }
             }
         } finally {
@@ -217,7 +301,6 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // Add a space automatically if inserting directly after a non-space character
             val needsLeadingSpace = rawStart > 0 &&
                 !currentText[rawStart - 1].isWhitespace() &&
                 !textToInsert.first().isWhitespace()
@@ -230,7 +313,6 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
             val newCursorPos = rawStart + finalInsertion.length
 
-            // Focus the field first
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
             val setArgs = Bundle().apply {
@@ -239,18 +321,16 @@ class VoiceAccessibilityService : AccessibilityService() {
             var inserted = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
 
             if (!inserted) {
-                // Fallback for WebViews / custom editors that reject ACTION_SET_TEXT
                 inserted = pasteFallback(target, finalInsertion, rawStart, rawEnd)
             }
 
-            // Save new cursor position
             lastPackageName = targetPkg
             lastViewId = targetId
             savedCursorStart = newCursorPos
             savedCursorEnd = newCursorPos
             hasSavedCursor = true
 
-            // Trigger Samsung / Google system keyboard by focusing & clicking the input box
+            // Open Samsung / Google system keyboard immediately
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             applySelection(target, newCursorPos)
@@ -262,7 +342,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
             }
 
-            // Re-apply exact cursor position slightly after click opens IME
+            // Re-apply exact cursor position after IME finishes opening
             mainHandler.postDelayed({
                 val refreshed = findTargetEditableNode()
                 if (refreshed != null) {
@@ -274,7 +354,6 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
             }, 160L)
 
-            Log.i(TAG, "Inserted text len=${finalInsertion.length} at $rawStart..$rawEnd -> cursor=$newCursorPos (ok=$inserted)")
             return inserted
         } finally {
             target.recycle()
@@ -282,7 +361,7 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Quick-tap fallback: focus the bottom/last editable field and pop up Samsung/Google keyboard.
+     * Quick-tap passthrough: focuses & clicks the underlying input box so normal typing opens immediately.
      */
     fun focusEditableAndShowKeyboard(): Boolean {
         val target = findTargetEditableNode() ?: return false
@@ -362,7 +441,6 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     private fun findTargetEditableNode(): AccessibilityNodeInfo? {
-        // 1. Currently input-focused editable node
         val focused = try {
             findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         } catch (_: Exception) {
@@ -375,7 +453,6 @@ class VoiceAccessibilityService : AccessibilityService() {
             focused.recycle()
         }
 
-        // 2. Collect editable nodes from active application windows
         val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
         try {
             for (win in windows) {
@@ -399,7 +476,6 @@ class VoiceAccessibilityService : AccessibilityService() {
             return null
         }
 
-        // Priority A: Exact match with last saved package + viewId
         var chosen: AccessibilityNodeInfo? = null
         if (lastPackageName != null && lastViewId != null) {
             chosen = editables.firstOrNull {
@@ -408,7 +484,6 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Priority B: Bottom-most visible editable node on screen (standard chat input bar position)
         if (chosen == null) {
             chosen = editables.maxByOrNull { node ->
                 val rect = Rect()
@@ -417,7 +492,6 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Recycle all nodes except the chosen one
         for (node in editables) {
             if (node !== chosen) node.recycle()
         }

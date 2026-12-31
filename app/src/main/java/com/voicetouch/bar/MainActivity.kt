@@ -8,7 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
-import android.widget.SeekBar
+import android.widget.CheckBox
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,8 +25,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPermOverlay: Button
     private lateinit var btnPermAccessibility: Button
     private lateinit var btnSelectKeyboard: Button
-    private lateinit var tvMarginLabel: TextView
-    private lateinit var seekBarBottomMargin: SeekBar
+    private lateinit var cbDebugOutline: CheckBox
 
     private lateinit var speechManager: PrioritySpeechManager
 
@@ -50,29 +49,19 @@ class MainActivity : AppCompatActivity() {
         btnPermOverlay = findViewById(R.id.btnPermOverlay)
         btnPermAccessibility = findViewById(R.id.btnPermAccessibility)
         btnSelectKeyboard = findViewById(R.id.btnSelectKeyboard)
-        tvMarginLabel = findViewById(R.id.tvMarginLabel)
-        seekBarBottomMargin = findViewById(R.id.seekBarBottomMargin)
+        cbDebugOutline = findViewById(R.id.cbDebugOutline)
 
-        val savedMargin = VoiceOverlayService.getSavedBottomMarginDp(this)
-        seekBarBottomMargin.progress = savedMargin
-        tvMarginLabel.text = "하단 바 위치 높이 (네비게이션 바 위로 조정): ${savedMargin}dp"
-
-        seekBarBottomMargin.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvMarginLabel.text = "하단 바 위치 높이 (네비게이션 바 위로 조정): ${progress}dp"
-                VoiceOverlayService.saveBottomMarginDp(this@MainActivity, progress)
-                if (VoiceOverlayService.isRunning) {
-                    val intent = Intent(this@MainActivity, VoiceOverlayService::class.java).apply {
-                        action = VoiceOverlayService.ACTION_UPDATE_MARGIN
-                        putExtra(VoiceOverlayService.EXTRA_BOTTOM_MARGIN_DP, progress)
-                    }
-                    startService(intent)
+        cbDebugOutline.isChecked = VoiceOverlayService.isDebugOutlineEnabled(this)
+        cbDebugOutline.setOnCheckedChangeListener { _, isChecked ->
+            VoiceOverlayService.setDebugOutlineEnabled(this, isChecked)
+            if (VoiceOverlayService.isRunning) {
+                val intent = Intent(this, VoiceOverlayService::class.java).apply {
+                    action = VoiceOverlayService.ACTION_UPDATE_DEBUG_OUTLINE
+                    putExtra(VoiceOverlayService.EXTRA_DEBUG_OUTLINE, isChecked)
                 }
+                startService(intent)
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
+        }
 
         btnPermAudio.setOnClickListener {
             val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -135,7 +124,7 @@ class MainActivity : AppCompatActivity() {
         if (!VoiceAccessibilityService.isServiceRunning()) {
             Toast.makeText(
                 this,
-                "3번 접근성 서비스를 켜야 입력창 자동 삽입과 커서 기억이 동작합니다.",
+                "3번 접근성 서비스를 켜야 입력창 위치 감지와 커서 기억이 동작합니다.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -166,10 +155,10 @@ class MainActivity : AppCompatActivity() {
 
         btnPermAudio.text = if (audioOk) "✅ 1. 마이크 권한 허용됨" else "❌ 1. 마이크 권한 허용"
         btnPermOverlay.text = if (overlayOk) "✅ 2. 다른 앱 위에 표시 허용됨" else "❌ 2. 다른 앱 위에 표시 권한 허용"
-        btnPermAccessibility.text = if (a11yOk) "✅ 3. 접근성 서비스 활성화됨" else "❌ 3. 접근성 서비스 활성화 (커서 기억·입력)"
+        btnPermAccessibility.text = if (a11yOk) "✅ 3. 접근성 서비스 활성화됨" else "❌ 3. 접근성 서비스 활성화 (입력창 감지·커서 기억)"
 
-        tvServiceStatus.text = if (running) "하단 음성바 상태: 실행 중 ✅" else "하단 음성바 상태: 중지됨"
-        btnToggleOverlay.text = if (running) "하단 음성바 중지" else "하단 음성바 시작"
+        tvServiceStatus.text = if (running) "원터치 음성 입력 상태: 실행 중 ✅" else "원터치 음성 입력 상태: 중지됨"
+        btnToggleOverlay.text = if (running) "원터치 음성 입력 중지" else "원터치 음성 입력 시작"
 
         speechManager.refreshEngines()
         tvEngineStatus.text = "음성 인식: ${speechManager.getDetectedSummary()}"
