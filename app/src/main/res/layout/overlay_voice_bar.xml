@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/overlayRoot"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="14dp"
+    android:paddingEnd="14dp"
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
+
+    <!-- Expanded waveform panel shown while pressing and holding -->
+    <LinearLayout
+        android:id="@+id/waveformPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_voice_bar_active"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvRecordingStatus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="듣고 있어요... 손을 떼면 입력 후 키보드가 열립니다"
+            android:textColor="#93C5FD"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <com.voicetouch.bar.WaveformView
+            android:id="@+id/waveformView"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginTop="10dp"
+            android:layout_marginBottom="8dp" />
+
+        <TextView
+            android:id="@+id/tvPartialTranscript"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="start"
+            android:gravity="center"
+            android:maxLines="2"
+            android:minHeight="22dp"
+            android:text="말씀하세요..."
+            android:textColor="#F8FAFC"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/tvSwipeCancelHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="↑ 위로 밀면 취소"
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Always-ready bottom hold-to-talk bar -->
+    <LinearLayout
+        android:id="@+id/holdBar"
+        android:layout_width="match_parent"
+        android:layout_height="46dp"
+        android:background="@drawable/bg_voice_bar_idle"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp">
+
+        <ImageView
+            android:id="@+id/ivMicIcon"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:contentDescription="마이크"
+            android:src="@drawable/ic_launcher_voice" />
+
+        <TextView
+            android:id="@+id/tvBarPrompt"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:text="꾹 눌러서 음성 입력"
+            android:textColor="#F8FAFC"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvEngineBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:textColor="#7DD3FC"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+</LinearLayout>

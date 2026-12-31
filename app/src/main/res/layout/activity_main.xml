@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0F172A"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="원터치 음성바"
+            android:textColor="#F8FAFC"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="어떤 앱에서든 하단 바를 꾹 누르면 파형과 함께 바로 녹음되고, 손을 떼면 글자 입력과 동시에 삼성/구글 키보드가 올라옵니다."
+            android:textColor="#94A3B8"
+            android:textSize="13sp" />
+
+        <!-- Status & Start/Stop Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:background="@drawable/bg_voice_bar_idle"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:id="@+id/tvServiceStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="하단 음성바 상태: 중지됨"
+                android:textColor="#F8FAFC"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvEngineStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="음성 엔진 확인 중..."
+                android:textColor="#7DD3FC"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvKeyboardStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="키보드 확인 중..."
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnToggleOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="#1A73E8"
+                android:text="하단 음성바 시작"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+
+        <!-- Permission Checklist -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="필수 권한 설정 (최초 1회)"
+            android:textColor="#E2E8F0"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="vertical">
+
+            <Button
+                android:id="@+id/btnPermAudio"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:backgroundTint="#1E293B"
+                android:text="1. 마이크 권한 허용"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnPermOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:backgroundTint="#1E293B"
+                android:text="2. 다른 앱 위에 표시 권한 허용"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnPermAccessibility"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:backgroundTint="#1E293B"
+                android:text="3. 접근성 서비스 활성화 (커서 기억·입력)"
+                android:textColor="#F8FAFC" />
+
+            <Button
+                android:id="@+id/btnSelectKeyboard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:backgroundTint="#1E293B"
+                android:text="4. 기본 키보드 선택 (삼성 우선 / Google)"
+                android:textColor="#F8FAFC" />
+        </LinearLayout>
+
+        <!-- Bottom Bar Position Offset -->
+        <TextView
+            android:id="@+id/tvMarginLabel"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="하단 바 위치 높이 (네비게이션 바 위로 조정): 12dp"
+            android:textColor="#CBD5E1"
+            android:textSize="13sp" />
+
+        <SeekBar
+            android:id="@+id/seekBarBottomMargin"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:max="120"
+            android:progress="12" />
+
+        <!-- Built-in Test Field -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="바로 테스트해 보기"
+            android:textColor="#E2E8F0"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@+id/etTestInput"
+            android:layout_width="match_parent"
+            android:layout_height="110dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="72dp"
+            android:background="@drawable/bg_voice_bar_idle"
+            android:gravity="top|start"
+            android:hint="여기를 누르지 않아도 아래 음성바를 꾹 눌러 말하면 입력됩니다.\n키보드를 내려도 마지막 커서 위치에서 이어서 녹음됩니다."
+            android:inputType="textMultiLine"
+            android:padding="14dp"
+            android:textColor="#F8FAFC"
+            android:textColorHint="#64748B"
+            android:textSize="14sp" />
+
+    </LinearLayout>
+</ScrollView>

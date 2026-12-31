@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">원터치 음성바</string>
+    <string name="accessibility_service_label">원터치 음성바 입력 도우미</string>
+    <string name="accessibility_service_description">화면 하단 음성 바를 꾹 눌러 말한 내용을 현재 입력창의 마지막 커서 위치에 삽입하고, 삼성/구글 키보드를 자동으로 띄우기 위해 사용됩니다.</string>
+</resources>
