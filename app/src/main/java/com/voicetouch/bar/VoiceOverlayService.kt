@@ -369,6 +369,7 @@ class VoiceOverlayService : Service() {
                 // Was actively holding & recording
                 if (isCancelZone || event.actionMasked == MotionEvent.ACTION_CANCEL) {
                     speechManager.cancel()
+                    VoiceAccessibilityService.instance?.cancelLiveDictation()
                     hideWaveformHud()
                     vibrateShort(15L)
                 } else {
@@ -417,6 +418,9 @@ class VoiceOverlayService : Service() {
         waveformView?.setCancelMode(false)
         waveformView?.startAnimation()
 
+        // Snapshot current EditText & cursor position for real-time live streaming
+        VoiceAccessibilityService.instance?.beginLiveDictation()
+
         speechManager.startListening(object : PrioritySpeechManager.Listener {
             override fun onReady() {}
 
@@ -429,6 +433,9 @@ class VoiceOverlayService : Service() {
             override fun onPartialText(text: String) {
                 mainHandler.post {
                     tvPartialTranscript?.text = text
+                    if (!isCancelZone) {
+                        VoiceAccessibilityService.instance?.updateLiveDictation(text)
+                    }
                 }
             }
 
@@ -459,6 +466,7 @@ class VoiceOverlayService : Service() {
 
             override fun onError(message: String) {
                 mainHandler.post {
+                    VoiceAccessibilityService.instance?.cancelLiveDictation()
                     hideWaveformHud()
                     Toast.makeText(this@VoiceOverlayService, message, Toast.LENGTH_SHORT).show()
                 }

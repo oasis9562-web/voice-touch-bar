@@ -60,6 +60,16 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var savedCursorEnd: Int = -1
     private var hasSavedCursor: Boolean = false
 
+    // Live real-time dictation session state
+    private var isLiveSessionActive: Boolean = false
+    private var livePrefix: String = ""
+    private var liveSuffix: String = ""
+    private var liveOriginalText: String = ""
+    private var liveOriginalCursorStart: Int = 0
+    private var liveOriginalCursorEnd: Int = 0
+    private var liveNeedsLeadingSpace: Boolean = false
+    private var liveLastInserted: String = ""
+
     private var syncScheduled = false
     private val syncRunnable = Runnable {
         syncScheduled = false
@@ -95,21 +105,25 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (!isKeyboardVisible) {
+                if (!isKeyboardVisible && !isLiveSessionActive) {
                     scheduleBoundsSync(140L)
                 }
             }
 
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
-                captureCursorFromEvent(event)
+                if (!isLiveSessionActive) {
+                    captureCursorFromEvent(event)
+                }
             }
 
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                captureCursorFromNode(event.source, event.packageName?.toString())
-                if (!isKeyboardVisible) {
-                    scheduleBoundsSync(100L)
+                if (!isLiveSessionActive) {
+                    captureCursorFromNode(event.source, event.packageName?.toString())
+                    if (!isKeyboardVisible) {
+                        scheduleBoundsSync(100L)
+                    }
                 }
             }
         }
@@ -265,20 +279,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Inserts [spokenText] at the remembered cursor position in the active app's input box,
-     * then immediately focuses & clicks the input box so Samsung/Google Keyboard opens for editing.
+     * Snapshots the current EditText text and cursor position when the user begins holding
+     * the input box so partial speech results can stream live into the chat box without duplication.
      */
-    fun insertTextAndShowKeyboard(spokenText: String): Boolean {
-        val textToInsert = spokenText.trim()
-        if (textToInsert.isEmpty()) return false
-
-        val target = findTargetEditableNode()
-        if (target == null) {
-            Log.w(TAG, "No editable input node found on screen")
-            return false
-        }
-
-        try {
+    fun beginLiveDictation(): Boolean {
+        val target = findTargetEditableNode() ?: return false
+        return try {
             val currentText = extractRealText(target)
             val targetPkg = target.packageName?.toString()
             val targetId = target.viewIdResourceName
@@ -301,17 +307,145 @@ class VoiceAccessibilityService : AccessibilityService() {
                 }
             }
 
-            val needsLeadingSpace = rawStart > 0 &&
-                !currentText[rawStart - 1].isWhitespace() &&
-                !textToInsert.first().isWhitespace()
-            val finalInsertion = if (needsLeadingSpace) " $textToInsert" else textToInsert
+            lastPackageName = targetPkg
+            lastViewId = targetId
+            liveOriginalText = currentText
+            liveOriginalCursorStart = rawStart
+            liveOriginalCursorEnd = rawEnd
+            livePrefix = currentText.substring(0, rawStart)
+            liveSuffix = currentText.substring(rawEnd)
+            liveNeedsLeadingSpace = rawStart > 0 && !currentText[rawStart - 1].isWhitespace()
+            liveLastInserted = ""
+            isLiveSessionActive = true
+            true
+        } finally {
+            target.recycle()
+        }
+    }
 
-            val newText = buildString {
-                append(currentText.substring(0, rawStart))
-                append(finalInsertion)
-                append(currentText.substring(rawEnd))
+    /**
+     * Streams partial speech text directly into the chat input box in real time while holding,
+     * keeping the keyboard closed until the user releases.
+     */
+    fun updateLiveDictation(partialText: String) {
+        val trimmed = partialText.trim()
+        if (trimmed.isEmpty() || trimmed == liveLastInserted) return
+        if (!isLiveSessionActive) {
+            if (!beginLiveDictation()) return
+        }
+
+        val target = findTargetEditableNode() ?: return
+        try {
+            val finalInsertion = if (liveNeedsLeadingSpace && !trimmed.first().isWhitespace()) {
+                " $trimmed"
+            } else {
+                trimmed
             }
-            val newCursorPos = rawStart + finalInsertion.length
+            val newText = livePrefix + finalInsertion + liveSuffix
+            val newCursorPos = livePrefix.length + finalInsertion.length
+
+            val setArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
+            }
+            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)) {
+                liveLastInserted = trimmed
+                applySelection(target, newCursorPos)
+            }
+        } finally {
+            target.recycle()
+        }
+    }
+
+    /**
+     * Reverts any live-streamed partial text if the user swipes up to cancel or an error occurs.
+     */
+    fun cancelLiveDictation() {
+        if (!isLiveSessionActive) return
+        val hadInserted = liveLastInserted.isNotEmpty()
+        val origText = liveOriginalText
+        val origStart = liveOriginalCursorStart
+        val origEnd = liveOriginalCursorEnd
+        isLiveSessionActive = false
+        liveLastInserted = ""
+
+        if (!hadInserted) return
+        val target = findTargetEditableNode() ?: return
+        try {
+            val setArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, origText)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+            val selArgs = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, origStart)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, origEnd)
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+        } finally {
+            target.recycle()
+        }
+    }
+
+    /**
+     * Finalizes [spokenText] at the snapshotted cursor position (cleanly replacing any live partial text),
+     * then immediately focuses & clicks the input box so Samsung/Google Keyboard opens for editing.
+     */
+    fun insertTextAndShowKeyboard(spokenText: String): Boolean {
+        val textToInsert = spokenText.trim()
+        if (textToInsert.isEmpty()) {
+            cancelLiveDictation()
+            return false
+        }
+
+        val target = findTargetEditableNode()
+        if (target == null) {
+            isLiveSessionActive = false
+            Log.w(TAG, "No editable input node found on screen")
+            return false
+        }
+
+        try {
+            val targetPkg = target.packageName?.toString()
+            val targetId = target.viewIdResourceName
+
+            val (prefix, suffix, needsLeadingSpace, rawStart, rawEnd) = if (isLiveSessionActive) {
+                Quintuple(livePrefix, liveSuffix, liveNeedsLeadingSpace, liveOriginalCursorStart, liveOriginalCursorEnd)
+            } else {
+                val currentText = extractRealText(target)
+                val sameFieldAsSaved = hasSavedCursor &&
+                    targetPkg == lastPackageName &&
+                    (lastViewId == null || targetId == null || lastViewId == targetId)
+
+                val (s, e) = when {
+                    sameFieldAsSaved && savedCursorStart in 0..currentText.length -> {
+                        savedCursorStart to savedCursorEnd.coerceIn(savedCursorStart, currentText.length)
+                    }
+                    target.textSelectionStart in 0..currentText.length -> {
+                        val st = target.textSelectionStart
+                        val en = target.textSelectionEnd.coerceIn(st, currentText.length)
+                        st to en
+                    }
+                    else -> currentText.length to currentText.length
+                }
+                Quintuple(
+                    currentText.substring(0, s),
+                    currentText.substring(e),
+                    s > 0 && !currentText[s - 1].isWhitespace(),
+                    s,
+                    e
+                )
+            }
+
+            isLiveSessionActive = false
+            liveLastInserted = ""
+
+            val finalInsertion = if (needsLeadingSpace && !textToInsert.first().isWhitespace()) {
+                " $textToInsert"
+            } else {
+                textToInsert
+            }
+
+            val newText = prefix + finalInsertion + suffix
+            val newCursorPos = prefix.length + finalInsertion.length
 
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
@@ -359,6 +493,14 @@ class VoiceAccessibilityService : AccessibilityService() {
             target.recycle()
         }
     }
+
+    private data class Quintuple<A, B, C, D, E>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D,
+        val fifth: E
+    )
 
     /**
      * Quick-tap passthrough: focuses & clicks the underlying input box so normal typing opens immediately.
