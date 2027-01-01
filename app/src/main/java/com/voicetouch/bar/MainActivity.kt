@@ -8,7 +8,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,8 +23,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPermAudio: Button
     private lateinit var btnPermOverlay: Button
     private lateinit var btnPermAccessibility: Button
+    private lateinit var btnSelectEngine: Button
     private lateinit var btnSelectKeyboard: Button
-    private lateinit var cbDebugOutline: CheckBox
 
     private lateinit var speechManager: PrioritySpeechManager
 
@@ -48,20 +47,8 @@ class MainActivity : AppCompatActivity() {
         btnPermAudio = findViewById(R.id.btnPermAudio)
         btnPermOverlay = findViewById(R.id.btnPermOverlay)
         btnPermAccessibility = findViewById(R.id.btnPermAccessibility)
+        btnSelectEngine = findViewById(R.id.btnSelectEngine)
         btnSelectKeyboard = findViewById(R.id.btnSelectKeyboard)
-        cbDebugOutline = findViewById(R.id.cbDebugOutline)
-
-        cbDebugOutline.isChecked = VoiceOverlayService.isDebugOutlineEnabled(this)
-        cbDebugOutline.setOnCheckedChangeListener { _, isChecked ->
-            VoiceOverlayService.setDebugOutlineEnabled(this, isChecked)
-            if (VoiceOverlayService.isRunning) {
-                val intent = Intent(this, VoiceOverlayService::class.java).apply {
-                    action = VoiceOverlayService.ACTION_UPDATE_DEBUG_OUTLINE
-                    putExtra(VoiceOverlayService.EXTRA_DEBUG_OUTLINE, isChecked)
-                }
-                startService(intent)
-            }
-        }
 
         btnPermAudio.setOnClickListener {
             val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -86,6 +73,27 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        btnSelectEngine.setOnClickListener {
+            val nextMode = when (PrioritySpeechManager.getEngineMode(this)) {
+                PrioritySpeechManager.ENGINE_MODE_AUTO -> PrioritySpeechManager.ENGINE_MODE_SAMSUNG
+                PrioritySpeechManager.ENGINE_MODE_SAMSUNG -> PrioritySpeechManager.ENGINE_MODE_GOOGLE
+                else -> PrioritySpeechManager.ENGINE_MODE_AUTO
+            }
+            PrioritySpeechManager.setEngineMode(this, nextMode)
+            if (VoiceOverlayService.isRunning) {
+                val intent = Intent(this, VoiceOverlayService::class.java).apply {
+                    action = VoiceOverlayService.ACTION_RELOAD_ENGINE
+                }
+                startService(intent)
+            }
+            refreshUi()
+            Toast.makeText(
+                this,
+                "음성 엔진: ${PrioritySpeechManager.getEngineModeLabel(nextMode)}",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         btnSelectKeyboard.setOnClickListener {
@@ -124,7 +132,7 @@ class MainActivity : AppCompatActivity() {
         if (!VoiceAccessibilityService.isServiceRunning()) {
             Toast.makeText(
                 this,
-                "3번 접근성 서비스를 켜야 입력창 위치 감지와 커서 기억이 동작합니다.",
+                "3번 접근성 서비스를 켜야 입력창 자동 입력이 동작합니다.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -155,10 +163,13 @@ class MainActivity : AppCompatActivity() {
 
         btnPermAudio.text = if (audioOk) "✅ 1. 마이크 권한 허용됨" else "❌ 1. 마이크 권한 허용"
         btnPermOverlay.text = if (overlayOk) "✅ 2. 다른 앱 위에 표시 허용됨" else "❌ 2. 다른 앱 위에 표시 권한 허용"
-        btnPermAccessibility.text = if (a11yOk) "✅ 3. 접근성 서비스 활성화됨" else "❌ 3. 접근성 서비스 활성화 (입력창 감지·커서 기억)"
+        btnPermAccessibility.text = if (a11yOk) "✅ 3. 접근성 서비스 활성화됨" else "❌ 3. 접근성 서비스 활성화 (자동 입력)"
 
-        tvServiceStatus.text = if (running) "원터치 음성 입력 상태: 실행 중 ✅" else "원터치 음성 입력 상태: 중지됨"
-        btnToggleOverlay.text = if (running) "원터치 음성 입력 중지" else "원터치 음성 입력 시작"
+        tvServiceStatus.text = if (running) "플로팅 음성 버튼 상태: 실행 중 ✅" else "플로팅 음성 버튼 상태: 중지됨"
+        btnToggleOverlay.text = if (running) "플로팅 음성 버튼 중지" else "플로팅 음성 버튼 시작"
+
+        val mode = PrioritySpeechManager.getEngineMode(this)
+        btnSelectEngine.text = "4. 음성 엔진 전환: ${PrioritySpeechManager.getEngineModeLabel(mode)}"
 
         speechManager.refreshEngines()
         tvEngineStatus.text = "음성 인식: ${speechManager.getDetectedSummary()}"

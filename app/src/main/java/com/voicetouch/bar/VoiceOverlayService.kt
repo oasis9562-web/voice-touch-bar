@@ -5,12 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -24,18 +25,22 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import kotlin.math.abs
 
 /**
- * Foreground service using a TWO-WINDOW invisible-anchor architecture:
- * 1. touchAnchorView: Completely invisible (transparent) overlay placed pixel-for-pixel
- *    directly over the underlying app's actual input box (e.g. KakaoTalk's "메시지 입력").
- *    - Hidden whenever the keyboard is open or no input box is on screen.
- *    - Press & hold (>= 120ms) -> shows waveform HUD right above the input box & starts recording.
- *    - Quick tap (< 120ms) -> passes straight through to open Samsung/Google Keyboard normally.
+ * Foreground service using a lightweight FLOATING MIC BUTTON + WAVEFORM HUD architecture:
+ * 1. floatingMicButton: Compact 48dp semi-transparent circular mic button docked on the screen edge.
+ *    - Zero idle background accessibility tree scanning (ultra-low CPU/battery on low-end phones).
+ *    - Press & hold (>= 110ms stationary) -> immediately opens Waveform HUD & starts recording.
+ *    - Swipe up while recording -> cancels cleanly.
+ *    - Quick drag (> 12dp before hold triggers) -> repositions button & snaps to nearest edge.
+ *    - Release after speaking -> inserts text into the active/detected input box & opens
+ *      Samsung/Google Keyboard (or copies to clipboard if the screen has no input box).
  * 2. waveformHudView: Non-touchable floating waveform panel shown ONLY while holding & speaking.
  */
 class VoiceOverlayService : Service() {
@@ -45,37 +50,25 @@ class VoiceOverlayService : Service() {
         private const val CHANNEL_ID = "voicetouch_overlay_channel"
         private const val NOTIFICATION_ID = 1001
         private const val PREFS_NAME = "voicetouch_prefs"
-        private const val KEY_DEBUG_OUTLINE = "debug_outline"
+        private const val KEY_BTN_SIDE_RIGHT = "btn_side_right"
+        private const val KEY_BTN_Y_RATIO = "btn_y_ratio"
 
         const val ACTION_START = "com.voicetouch.bar.ACTION_START"
         const val ACTION_STOP = "com.voicetouch.bar.ACTION_STOP"
-        const val ACTION_UPDATE_DEBUG_OUTLINE = "com.voicetouch.bar.ACTION_UPDATE_DEBUG_OUTLINE"
-        const val EXTRA_DEBUG_OUTLINE = "extra_debug_outline"
+        const val ACTION_RELOAD_ENGINE = "com.voicetouch.bar.ACTION_RELOAD_ENGINE"
 
         @Volatile
         var isRunning: Boolean = false
             private set
-
-        fun isDebugOutlineEnabled(context: Context): Boolean {
-            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_DEBUG_OUTLINE, false)
-        }
-
-        fun setDebugOutlineEnabled(context: Context, enabled: Boolean) {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_DEBUG_OUTLINE, enabled)
-                .apply()
-        }
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var speechManager: PrioritySpeechManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Window 1: Invisible touch anchor exactly over the target EditText
-    private var touchAnchorView: View? = null
-    private var touchAnchorParams: WindowManager.LayoutParams? = null
+    // Window 1: Compact draggable circular floating mic button
+    private var floatingBtnView: ImageView? = null
+    private var floatingBtnParams: WindowManager.LayoutParams? = null
 
     // Window 2: Non-touchable waveform HUD shown ONLY while holding & recording
     private var waveformHudView: View? = null
@@ -87,24 +80,24 @@ class VoiceOverlayService : Service() {
     private var tvPartialTranscript: TextView? = null
     private var tvSwipeCancelHint: TextView? = null
 
-    private var latestKeyboardVisible = false
-    private var latestTargetRect: Rect? = null
-
     private var isHoldingForVoice = false
+    private var isDraggingButton = false
     private var isCancelZone = false
+    private var downRawX = 0f
     private var downRawY = 0f
+    private var startParamX = 0
+    private var startParamY = 0
     private var recordingStartMs = 0L
 
-    private val holdTriggerDelayMs = 95L
-    private val cancelSwipeThresholdDp = 95f
-
-    private var lastAnchorX = Int.MIN_VALUE
-    private var lastAnchorY = Int.MIN_VALUE
-    private var lastAnchorW = -1
-    private var lastAnchorH = -1
+    private val holdTriggerDelayMs = 110L
+    private val cancelSwipeThresholdDp = 90f
+    private val dragSlopDp = 12f
+    private val buttonSizeDp = 48
 
     private val startHoldRunnable = Runnable {
-        beginVoiceRecording()
+        if (!isDraggingButton) {
+            beginVoiceRecording()
+        }
     }
 
     private val elapsedTimerRunnable = object : Runnable {
@@ -121,19 +114,13 @@ class VoiceOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        VoiceAccessibilityService.autoScanEnabled = false
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         speechManager = PrioritySpeechManager(this)
         speechManager.preWarm()
 
         startForegroundSafely()
         attachWindows()
-
-        VoiceAccessibilityService.setStateListener { keyboardVisible, targetRect ->
-            latestKeyboardVisible = keyboardVisible
-            latestTargetRect = targetRect
-            syncTouchAnchorWindow()
-        }
-        VoiceAccessibilityService.instance?.requestImmediateBoundsSync()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -142,10 +129,8 @@ class VoiceOverlayService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_UPDATE_DEBUG_OUTLINE -> {
-                val enabled = intent.getBooleanExtra(EXTRA_DEBUG_OUTLINE, false)
-                setDebugOutlineEnabled(this, enabled)
-                applyTouchAnchorStyle()
+            ACTION_RELOAD_ENGINE -> {
+                speechManager.reloadEnginePreference()
             }
         }
         return START_STICKY
@@ -154,7 +139,6 @@ class VoiceOverlayService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
-        VoiceAccessibilityService.setStateListener(null)
         mainHandler.removeCallbacksAndMessages(null)
         speechManager.release()
         detachWindows()
@@ -170,7 +154,7 @@ class VoiceOverlayService : Service() {
                 "원터치 음성바 실행 알림",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "입력창을 꾹 눌러 바로 음성 입력하는 기능을 유지합니다."
+                description = "작은 플로팅 마이크 버튼을 꾹 눌러 어디서나 음성 입력합니다."
             }
             nm.createNotificationChannel(channel)
         }
@@ -195,8 +179,8 @@ class VoiceOverlayService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_voice)
-            .setContentTitle("원터치 음성바 활성화됨")
-            .setContentText("채팅 입력창을 꾹 누르면 바로 파형과 함께 음성 입력됩니다.")
+            .setContentTitle("원터치 음성 버튼 활성화됨")
+            .setContentText("작은 마이크 버튼을 꾹 누르고 말하세요. 드래그로 위치를 옮길 수 있습니다.")
             .setContentIntent(openPending)
             .addAction(0, "중지", stopPending)
             .setOngoing(true)
@@ -227,33 +211,48 @@ class VoiceOverlayService : Service() {
     }
 
     private fun attachWindows() {
-        // 1. Invisible touch anchor window
-        val anchor = View(this)
-        touchAnchorView = anchor
-        applyTouchAnchorStyle()
+        val dm = resources.displayMetrics
+        val btnSizePx = dpToPx(buttonSizeDp)
+        val edgeMarginPx = dpToPx(6)
 
-        val anchorParams = WindowManager.LayoutParams(
-            1,
-            1,
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val dockRight = prefs.getBoolean(KEY_BTN_SIDE_RIGHT, true)
+        val savedYRatio = prefs.getFloat(KEY_BTN_Y_RATIO, 0.62f).coerceIn(0.12f, 0.85f)
+
+        // 1. Compact draggable circular floating mic button
+        val btn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_voice)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val pad = dpToPx(11)
+            setPadding(pad, pad, pad, pad)
+            setBackgroundResource(R.drawable.bg_floating_mic_idle)
+            alpha = 0.80f
+            elevation = dpToPx(4).toFloat()
+            contentDescription = "원터치 음성 입력 버튼"
+        }
+        floatingBtnView = btn
+
+        val btnParams = WindowManager.LayoutParams(
+            btnSizePx,
+            btnSizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = 0
+            x = if (dockRight) dm.widthPixels - btnSizePx - edgeMarginPx else edgeMarginPx
+            y = (dm.heightPixels * savedYRatio).toInt()
+                .coerceIn(dpToPx(64), dm.heightPixels - btnSizePx - dpToPx(72))
             windowAnimations = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        touchAnchorParams = anchorParams
-        anchor.visibility = View.GONE
-        anchor.setOnTouchListener { _, event ->
-            handleAnchorTouch(event)
+        floatingBtnParams = btnParams
+        btn.setOnTouchListener { _, event ->
+            handleFloatingButtonTouch(event)
             true
         }
 
@@ -276,15 +275,15 @@ class VoiceOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dpToPx(84)
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dpToPx(76)
             windowAnimations = 0
         }
         waveformHudParams = hudParams
         hud.visibility = View.GONE
 
         try {
-            windowManager.addView(anchor, anchorParams)
+            windowManager.addView(btn, btnParams)
             windowManager.addView(hud, hudParams)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add overlay windows: ${e.message}")
@@ -294,7 +293,7 @@ class VoiceOverlayService : Service() {
     }
 
     private fun detachWindows() {
-        touchAnchorView?.let {
+        floatingBtnView?.let {
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {
@@ -306,74 +305,36 @@ class VoiceOverlayService : Service() {
             } catch (_: Exception) {
             }
         }
-        touchAnchorView = null
-        touchAnchorParams = null
+        floatingBtnView = null
+        floatingBtnParams = null
         waveformHudView = null
         waveformHudParams = null
     }
 
-    private fun applyTouchAnchorStyle() {
-        val anchor = touchAnchorView ?: return
-        if (isDebugOutlineEnabled(this)) {
-            anchor.setBackgroundResource(R.drawable.bg_touch_anchor_debug)
-        } else {
-            anchor.setBackgroundColor(Color.TRANSPARENT)
-        }
-    }
+    private fun handleFloatingButtonTouch(event: MotionEvent) {
+        val btn = floatingBtnView ?: return
+        val params = floatingBtnParams ?: return
+        val dragSlopPx = dpToPx(dragSlopDp.toInt())
 
-    private fun syncTouchAnchorWindow() {
-        val anchor = touchAnchorView ?: return
-        val params = touchAnchorParams ?: return
-
-        // Never move or hide the anchor mid-recording so the touch stream is never broken
-        if (isHoldingForVoice) return
-
-        val rect = latestTargetRect
-        if (latestKeyboardVisible || rect == null || rect.width() < 48 || rect.height() < 24) {
-            if (anchor.visibility != View.GONE) {
-                anchor.visibility = View.GONE
-            }
-            return
-        }
-
-        val wasGone = anchor.visibility != View.VISIBLE
-        val boundsChanged = lastAnchorX != rect.left ||
-            lastAnchorY != rect.top ||
-            lastAnchorW != rect.width() ||
-            lastAnchorH != rect.height()
-
-        if (!wasGone && !boundsChanged) return
-
-        params.x = rect.left
-        params.y = rect.top
-        params.width = rect.width()
-        params.height = rect.height()
-        lastAnchorX = rect.left
-        lastAnchorY = rect.top
-        lastAnchorW = rect.width()
-        lastAnchorH = rect.height()
-
-        if (wasGone) {
-            anchor.visibility = View.VISIBLE
-        }
-        try {
-            windowManager.updateViewLayout(anchor, params)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun handleAnchorTouch(event: MotionEvent) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                downRawX = event.rawX
                 downRawY = event.rawY
+                startParamX = params.x
+                startParamY = params.y
                 isHoldingForVoice = false
+                isDraggingButton = false
                 isCancelZone = false
+                btn.alpha = 1.0f
                 speechManager.preWarm()
                 mainHandler.removeCallbacks(startHoldRunnable)
                 mainHandler.postDelayed(startHoldRunnable, holdTriggerDelayMs)
             }
 
             MotionEvent.ACTION_MOVE -> {
+                val dx = event.rawX - downRawX
+                val dy = event.rawY - downRawY
+
                 if (isHoldingForVoice) {
                     val dragUpPx = downRawY - event.rawY
                     val nowCancel = dragUpPx > dpToPx(cancelSwipeThresholdDp.toInt())
@@ -381,22 +342,44 @@ class VoiceOverlayService : Service() {
                         isCancelZone = nowCancel
                         updateCancelVisuals(nowCancel)
                     }
+                    return
+                }
+
+                if (!isDraggingButton && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                    isDraggingButton = true
+                    mainHandler.removeCallbacks(startHoldRunnable)
+                }
+
+                if (isDraggingButton) {
+                    val dm = resources.displayMetrics
+                    val btnSizePx = params.width
+                    params.x = (startParamX + dx.toInt()).coerceIn(0, dm.widthPixels - btnSizePx)
+                    params.y = (startParamY + dy.toInt()).coerceIn(dpToPx(40), dm.heightPixels - btnSizePx - dpToPx(48))
+                    try {
+                        windowManager.updateViewLayout(btn, params)
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(startHoldRunnable)
 
+                if (isDraggingButton) {
+                    isDraggingButton = false
+                    snapButtonToNearestEdge(btn, params)
+                    btn.alpha = 0.80f
+                    return
+                }
+
                 if (!isHoldingForVoice) {
-                    // Quick tap (< 120ms): hide invisible anchor & open keyboard just like a normal tap
+                    btn.alpha = 0.80f
                     if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        touchAnchorView?.visibility = View.GONE
-                        val a11y = VoiceAccessibilityService.instance
-                        if (a11y != null) {
-                            a11y.focusEditableAndShowKeyboard()
-                        } else {
-                            Toast.makeText(this, "접근성 서비스를 켜 주세요.", Toast.LENGTH_SHORT).show()
-                        }
+                        Toast.makeText(
+                            this,
+                            "꾹 누르고 말하기 · 드래그로 위치 이동",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                     return
                 }
@@ -416,28 +399,52 @@ class VoiceOverlayService : Service() {
         }
     }
 
+    private fun snapButtonToNearestEdge(btn: View, params: WindowManager.LayoutParams) {
+        val dm = resources.displayMetrics
+        val btnSizePx = params.width
+        val edgeMarginPx = dpToPx(6)
+        val centerX = params.x + btnSizePx / 2
+        val dockRight = centerX >= dm.widthPixels / 2
+
+        params.x = if (dockRight) dm.widthPixels - btnSizePx - edgeMarginPx else edgeMarginPx
+        params.y = params.y.coerceIn(dpToPx(56), dm.heightPixels - btnSizePx - dpToPx(64))
+        try {
+            windowManager.updateViewLayout(btn, params)
+        } catch (_: Exception) {
+        }
+
+        val yRatio = params.y.toFloat() / dm.heightPixels.coerceAtLeast(1)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_BTN_SIDE_RIGHT, dockRight)
+            .putFloat(KEY_BTN_Y_RATIO, yRatio)
+            .apply()
+    }
+
     private fun beginVoiceRecording() {
         isHoldingForVoice = true
         isCancelZone = false
         vibrateShort(25L)
 
-        // Position waveform HUD cleanly right below top search bars (e.g. Naver) or right above bottom chat bars
+        floatingBtnView?.apply {
+            setBackgroundResource(R.drawable.bg_floating_mic_active)
+            alpha = 1.0f
+            scaleX = 1.12f
+            scaleY = 1.12f
+        }
+
         val hud = waveformHudView
         val hudParams = waveformHudParams
         if (hud != null && hudParams != null) {
             val screenHeight = resources.displayMetrics.heightPixels
-            val rect = latestTargetRect
-            if (rect != null && rect.top < screenHeight / 3) {
-                hudParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                hudParams.y = (rect.bottom + dpToPx(12)).coerceIn(dpToPx(64), screenHeight / 2)
-            } else {
+            val btnY = floatingBtnParams?.y ?: (screenHeight / 2)
+            // Keep waveform HUD away from the user's thumb
+            if (btnY < screenHeight / 3) {
                 hudParams.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                val bottomOffset = if (rect != null) {
-                    (screenHeight - rect.top + dpToPx(12)).coerceIn(dpToPx(64), screenHeight / 2)
-                } else {
-                    dpToPx(84)
-                }
-                hudParams.y = bottomOffset
+                hudParams.y = dpToPx(96)
+            } else {
+                hudParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                hudParams.y = dpToPx(76)
             }
             hud.visibility = View.VISIBLE
             try {
@@ -452,7 +459,7 @@ class VoiceOverlayService : Service() {
             speechManager.getCurrentEngineLabel().contains("Google") -> "Google 음성"
             else -> "음성 입력"
         }
-        tvRecordingStatus?.text = "[$engineTag] 듣고 있어요... 손을 떼면 입력 후 키보드가 열립니다"
+        tvRecordingStatus?.text = "[$engineTag] 듣고 있어요... 손을 떼면 입력됩니다"
         tvElapsedTimer?.text = "00:00"
         tvElapsedTimer?.setTextColor(Color.parseColor("#38BDF8"))
         tvPartialTranscript?.text = "말씀하세요..."
@@ -465,7 +472,7 @@ class VoiceOverlayService : Service() {
         mainHandler.removeCallbacks(elapsedTimerRunnable)
         mainHandler.postDelayed(elapsedTimerRunnable, 500L)
 
-        // Snapshot current EditText & cursor position for real-time live streaming
+        // On-demand single snapshot of current EditText for live streaming (0 idle overhead!)
         VoiceAccessibilityService.instance?.beginLiveDictation()
 
         speechManager.startListening(object : PrioritySpeechManager.Listener {
@@ -489,22 +496,22 @@ class VoiceOverlayService : Service() {
             override fun onFinalText(text: String) {
                 mainHandler.post {
                     hideWaveformHud()
-                    touchAnchorView?.visibility = View.GONE
                     val a11y = VoiceAccessibilityService.instance
                     if (a11y != null) {
                         val ok = a11y.insertTextAndShowKeyboard(text)
                         if (!ok) {
+                            copyToClipboardFallback(text)
                             Toast.makeText(
                                 this@VoiceOverlayService,
-                                "입력창에 텍스트를 넣지 못했습니다.",
+                                "입력창이 없어 클립보드에 복사되었습니다.",
                                 Toast.LENGTH_SHORT
                             ).show()
-                            syncTouchAnchorWindow()
                         }
                     } else {
+                        copyToClipboardFallback(text)
                         Toast.makeText(
                             this@VoiceOverlayService,
-                            "접근성 서비스를 먼저 활성화해 주세요.",
+                            "클립보드에 복사됨 (접근성 켜면 자동 입력)",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -521,17 +528,27 @@ class VoiceOverlayService : Service() {
         })
     }
 
+    private fun copyToClipboardFallback(text: String) {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("voicetouch", text))
+        } catch (_: Exception) {
+        }
+    }
+
     private fun updateCancelVisuals(cancel: Boolean) {
         vibrateShort(15L)
         waveformView?.setCancelMode(cancel)
         if (cancel) {
+            floatingBtnView?.setBackgroundResource(R.drawable.bg_floating_mic_cancel)
             waveformPanel?.setBackgroundResource(R.drawable.bg_voice_bar_cancel)
             tvRecordingStatus?.text = "손을 떼면 녹음이 취소됩니다"
             tvElapsedTimer?.setTextColor(Color.parseColor("#FCA5A5"))
             tvSwipeCancelHint?.text = "취소 영역"
         } else {
+            floatingBtnView?.setBackgroundResource(R.drawable.bg_floating_mic_active)
             waveformPanel?.setBackgroundResource(R.drawable.bg_voice_bar_active)
-            tvRecordingStatus?.text = "듣고 있어요... 손을 떼면 입력 후 키보드가 열립니다"
+            tvRecordingStatus?.text = "듣고 있어요... 손을 떼면 입력됩니다"
             tvElapsedTimer?.setTextColor(Color.parseColor("#38BDF8"))
             tvSwipeCancelHint?.text = "↑ 위로 밀면 취소"
         }
@@ -543,7 +560,12 @@ class VoiceOverlayService : Service() {
         mainHandler.removeCallbacks(elapsedTimerRunnable)
         waveformView?.stopAnimation()
         waveformHudView?.visibility = View.GONE
-        syncTouchAnchorWindow()
+        floatingBtnView?.apply {
+            setBackgroundResource(R.drawable.bg_floating_mic_idle)
+            alpha = 0.80f
+            scaleX = 1.0f
+            scaleY = 1.0f
+        }
     }
 
     private fun vibrateShort(durationMs: Long) {

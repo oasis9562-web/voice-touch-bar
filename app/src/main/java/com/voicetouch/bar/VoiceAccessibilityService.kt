@@ -36,6 +36,9 @@ class VoiceAccessibilityService : AccessibilityService() {
             private set
 
         @Volatile
+        var autoScanEnabled: Boolean = false
+
+        @Volatile
         var isKeyboardVisible: Boolean = false
             private set
 
@@ -47,7 +50,9 @@ class VoiceAccessibilityService : AccessibilityService() {
 
         fun setStateListener(listener: ((keyboardVisible: Boolean, targetBounds: Rect?) -> Unit)?) {
             stateListener = listener
-            listener?.invoke(isKeyboardVisible, currentTargetBounds?.let { Rect(it) })
+            if (autoScanEnabled) {
+                listener?.invoke(isKeyboardVisible, currentTargetBounds?.let { Rect(it) })
+            }
         }
 
         fun isServiceRunning(): Boolean = instance != null
@@ -100,9 +105,11 @@ class VoiceAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Log.i(TAG, "VoiceAccessibilityService connected")
-        updateKeyboardVisibility()
-        scheduleBoundsSync(30L)
+        Log.i(TAG, "VoiceAccessibilityService connected (autoScan=$autoScanEnabled)")
+        if (autoScanEnabled) {
+            updateKeyboardVisibility()
+            scheduleBoundsSync(30L)
+        }
     }
 
     override fun onDestroy() {
@@ -118,6 +125,30 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        // Ultra-lightweight floating-button mode: zero background tree scanning!
+        if (!autoScanEnabled) {
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
+                    if (!isLiveSessionActive) {
+                        captureCursorFromEvent(event)
+                    }
+                }
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                    lastTextChangedTimeMs = android.os.SystemClock.uptimeMillis()
+                    if (!isLiveSessionActive) {
+                        captureCursorFromNode(event.source, event.packageName?.toString())
+                    }
+                }
+                AccessibilityEvent.TYPE_VIEW_FOCUSED,
+                AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                    if (!isLiveSessionActive) {
+                        captureCursorFromNode(event.source, event.packageName?.toString())
+                    }
+                }
+            }
+            return
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {

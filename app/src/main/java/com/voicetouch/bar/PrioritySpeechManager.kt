@@ -48,6 +48,32 @@ class PrioritySpeechManager(private val context: Context) {
         private const val CONTINUATION_DELAY_MS = 40L
         private const val RETRY_DELAY_MS = 200L
         private const val BEEP_MUTE_DURATION_MS = 380L
+        private const val PREFS_NAME = "voicetouch_prefs"
+        private const val KEY_ENGINE_MODE = "speech_engine_mode"
+
+        const val ENGINE_MODE_AUTO = "auto"
+        const val ENGINE_MODE_SAMSUNG = "samsung"
+        const val ENGINE_MODE_GOOGLE = "google"
+
+        fun getEngineMode(context: Context): String {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_ENGINE_MODE, ENGINE_MODE_AUTO) ?: ENGINE_MODE_AUTO
+        }
+
+        fun setEngineMode(context: Context, mode: String) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ENGINE_MODE, mode)
+                .apply()
+        }
+
+        fun getEngineModeLabel(mode: String): String {
+            return when (mode) {
+                ENGINE_MODE_SAMSUNG -> "삼성 음성 입력 우선"
+                ENGINE_MODE_GOOGLE -> "Google 음성 입력 우선"
+                else -> "자동 (삼성 우선 → Google)"
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -89,7 +115,7 @@ class PrioritySpeechManager(private val context: Context) {
 
     /**
      * Pre-creates and binds SpeechRecognizer on the main thread so the remote RecognitionService
-     * IPC connection is already warm before the user finishes holding the input box.
+     * IPC connection is already warm before the user finishes holding the floating mic button.
      */
     fun preWarm() {
         mainHandler.post {
@@ -100,6 +126,17 @@ class PrioritySpeechManager(private val context: Context) {
             if (speechRecognizer != null && boundEngineKey == key) return@post
             destroyRecognizer()
             createRecognizerForEngine(engine)
+        }
+    }
+
+    fun reloadEnginePreference() {
+        mainHandler.post {
+            failedComponents.clear()
+            refreshEngines()
+            if (!isHolding && !isFinishing) {
+                destroyRecognizer()
+                preWarm()
+            }
         }
     }
 
@@ -169,9 +206,19 @@ class PrioritySpeechManager(private val context: Context) {
             }
         }
 
+        val mode = getEngineMode(context)
         val ordered = mutableListOf<EngineInfo>()
-        ordered.addAll(samsungServices)
-        ordered.addAll(googleServices)
+        when (mode) {
+            ENGINE_MODE_GOOGLE -> {
+                ordered.addAll(googleServices)
+                ordered.addAll(samsungServices)
+            }
+            else -> {
+                // AUTO or SAMSUNG: Samsung first, Google second
+                ordered.addAll(samsungServices)
+                ordered.addAll(googleServices)
+            }
+        }
         ordered.addAll(otherServices)
         ordered.add(EngineInfo("시스템 기본 음성", isSamsung = false, isGoogle = false, component = null))
 
@@ -187,12 +234,15 @@ class PrioritySpeechManager(private val context: Context) {
 
     fun getDetectedSummary(): String {
         if (engines.isEmpty()) refreshEngines()
+        val mode = getEngineMode(context)
         val hasSamsung = engines.any { it.isSamsung }
         val hasGoogle = engines.any { it.isGoogle }
+        val activeLabel = engines.firstOrNull()?.label ?: "시스템 기본 음성"
+        val modeTag = getEngineModeLabel(mode)
         return when {
-            hasSamsung && hasGoogle -> "삼성 음성 입력 (1순위) / Google 음성 입력 (대체)"
-            hasSamsung -> "삼성 음성 입력 (1순위)"
-            hasGoogle -> "Google 음성 입력 (기기에 외부호출 가능한 삼성 엔진 없음)"
+            hasSamsung && hasGoogle -> "$activeLabel 사용 중 [$modeTag]"
+            hasSamsung -> "삼성 음성 입력 사용 중 [$modeTag]"
+            hasGoogle -> "Google 음성 입력 사용 중 (외부호출 삼성 엔진 없음)"
             else -> "시스템 기본 음성 인식"
         }
     }

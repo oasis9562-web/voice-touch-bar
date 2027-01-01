@@ -48,14 +48,16 @@ object KeyboardHelper {
         val activeLabel = activeIme?.loadLabel(context.packageManager)?.toString()
             ?: activeId.substringBefore("/").ifBlank { "알 수 없음" }
 
-        val recommended = samsungIme ?: googleIme
         val recommendedLabel = when {
+            samsungIme != null && googleIme != null -> "삼성 키보드 / Google 키보드"
             samsungIme != null -> "삼성 키보드"
             googleIme != null -> "Google 키보드 (Gboard)"
             else -> "시스템 기본 키보드"
         }
 
-        val isRecommendedActive = recommended != null && activeId == recommended.id
+        val isSamsungActive = samsungIme != null && activeId == samsungIme.id
+        val isGoogleActive = googleIme != null && activeId == googleIme.id
+        val isRecommendedActive = isSamsungActive || isGoogleActive
 
         return KeyboardStatus(
             activeImeId = activeId,

@@ -11,8 +11,8 @@ android {
         applicationId = "com.voicetouch.bar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.8.1"
+        versionCode = 13
+        versionName = "2.0.0"
     }
 
     signingConfigs {
