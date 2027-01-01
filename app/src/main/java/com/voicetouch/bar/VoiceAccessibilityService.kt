@@ -147,10 +147,11 @@ class VoiceAccessibilityService : AccessibilityService() {
                                 syncTargetEditableBounds()
                                 scheduleBoundsSync(160L)
                             }
-                            // Cold-start safety net for heavy Compose/WebView apps (e.g. Gemini):
+                            // Cold-start safety net for heavy Compose/WebView apps (e.g. Gemini, Antigravity):
                             // only runs if anchor is still null
                             scheduleColdStartFollowUp(pkg, cls, 450L)
-                            scheduleColdStartFollowUp(pkg, cls, 900L)
+                            scheduleColdStartFollowUp(pkg, cls, 950L)
+                            scheduleColdStartFollowUp(pkg, cls, 1800L)
                         }
                         return
                     }
@@ -1148,15 +1149,30 @@ class VoiceAccessibilityService : AccessibilityService() {
         return visible
     }
 
-    private fun isTopBarPrimaryApp(pkg: String?): Boolean {
+    private fun isBrowserApp(pkg: String?): Boolean {
         if (pkg == null) return false
-        return pkg == "com.nhn.android.search" ||
-            pkg == "com.android.chrome" ||
+        return pkg == "com.android.chrome" ||
             pkg == "com.sec.android.app.sbrowser" ||
             pkg == "com.naver.whale" ||
             pkg == "org.mozilla.firefox" ||
-            pkg == "com.microsoft.emmx" ||
-            pkg == "com.google.android.googlequicksearchbox"
+            pkg == "com.microsoft.emmx"
+    }
+
+    private fun isTopBarPrimaryApp(pkg: String?): Boolean {
+        if (pkg == null) return false
+        return pkg == "com.nhn.android.search" ||
+            pkg == "com.google.android.googlequicksearchbox" ||
+            isBrowserApp(pkg)
+    }
+
+    private fun isBrowserAddressBar(node: AccessibilityNodeInfo, rect: Rect, screenH: Int): Boolean {
+        if (rect.top >= (screenH * 0.22f).toInt()) return false
+        val vid = node.viewIdResourceName?.lowercase().orEmpty()
+        return vid.contains("url_bar") ||
+            vid.contains("location_bar") ||
+            vid.contains("url_field") ||
+            vid.contains("address") ||
+            vid.contains("search_box_text")
     }
 
     private fun findTargetEditableNode(): AccessibilityNodeInfo? {
@@ -1195,11 +1211,30 @@ class VoiceAccessibilityService : AccessibilityService() {
 
         val rawEditables = mutableListOf<AccessibilityNodeInfo>()
         val activeRootPkg = candidateRoots.firstOrNull()?.packageName?.toString()
-        val preferReverse = !isTopBarPrimaryApp(activeRootPkg)
-        val budget = intArrayOf(520)
-        for (root in candidateRoots) {
-            collectEditables(root, rawEditables, depth = 0, budget = budget, reverse = preferReverse)
-            if (budget[0] <= 0) break
+        val isBrowser = isBrowserApp(activeRootPkg)
+        if (isBrowser) {
+            // In browsers (e.g. Antigravity / ChatGPT / web chat), scan bottom-up first so deep
+            // bottom chat inputs are found before long conversation transcripts exhaust the budget.
+            val reverseBudget = intArrayOf(460)
+            for (root in candidateRoots) {
+                collectEditables(root, rawEditables, depth = 0, budget = reverseBudget, reverse = true)
+                if (reverseBudget[0] <= 0) break
+            }
+            // Also check top-down lightly so the browser URL bar is still detected on search/home pages
+            if (rawEditables.isEmpty()) {
+                val topBudget = intArrayOf(180)
+                for (root in candidateRoots) {
+                    collectEditables(root, rawEditables, depth = 0, budget = topBudget, reverse = false)
+                    if (topBudget[0] <= 0) break
+                }
+            }
+        } else {
+            val preferReverse = !isTopBarPrimaryApp(activeRootPkg)
+            val budget = intArrayOf(600)
+            for (root in candidateRoots) {
+                collectEditables(root, rawEditables, depth = 0, budget = budget, reverse = preferReverse)
+                if (budget[0] <= 0) break
+            }
         }
 
         val validEditables = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
@@ -1246,11 +1281,23 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 3. Initial selection: top-bar primary apps (Naver, browsers) prefer topmost visible input;
-        //    chat/messaging apps prefer bottommost visible input.
+        // 3. Initial selection:
+        //    - Browsers: prefer in-page input (e.g. Antigravity / web chat box) over the top URL bar!
+        //    - Naver / Google Search: prefer topmost search bar.
+        //    - Chat / messaging / standalone apps: prefer bottommost visible input.
         if (chosen == null) {
             val activePkg = validEditables.first().first.packageName?.toString()
-            chosen = if (isTopBarPrimaryApp(activePkg)) {
+            val screenH = resources.displayMetrics.heightPixels
+            chosen = if (isBrowserApp(activePkg)) {
+                val pageInputs = validEditables.filterNot { (node, rect) ->
+                    isBrowserAddressBar(node, rect, screenH)
+                }
+                if (pageInputs.isNotEmpty()) {
+                    pageInputs.maxByOrNull { (_, rect) -> rect.bottom }?.first
+                } else {
+                    validEditables.minByOrNull { (_, rect) -> rect.top }?.first
+                }
+            } else if (isTopBarPrimaryApp(activePkg)) {
                 validEditables.minByOrNull { (_, rect) -> rect.top }?.first
             } else {
                 validEditables.maxByOrNull { (_, rect) -> rect.bottom }?.first
@@ -1392,7 +1439,7 @@ class VoiceAccessibilityService : AccessibilityService() {
         budget: IntArray,
         reverse: Boolean
     ) {
-        if (depth > 28 || budget[0] <= 0) return
+        if (depth > 42 || budget[0] <= 0) return
         budget[0]--
         // IMPORTANT: Do NOT abort descending when a parent container reports isVisibleToUser == false.
         // In Compose (Gemini), WebView/Chrome (Antigravity), and Naver, wrapper ViewGroups often
