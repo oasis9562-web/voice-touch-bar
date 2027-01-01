@@ -66,8 +66,13 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var currentAnchorPackage: String? = null
     private var currentAnchorViewId: String? = null
     private var cachedAnchorNode: AccessibilityNodeInfo? = null
+    private var isCurrentAnchorPlaceholder: Boolean = false
     private var activeScreenPackage: String? = null
     private var activeScreenClass: String? = null
+
+    private val rectCachePrefs by lazy {
+        getSharedPreferences("voicetouch_screen_rect_cache", Context.MODE_PRIVATE)
+    }
 
     // Monotonic generation counter to cancel stale delayed paste/verification callbacks
     private var insertGeneration: Long = 0L
@@ -125,12 +130,25 @@ class VoiceAccessibilityService : AccessibilityService() {
                     if (cls != null) activeScreenClass = cls
 
                     if (screenChanged && !isLiveSessionActive) {
-                        // Immediately hide old anchor in 0ms on Back / screen / dialog change -> ZERO ghosting!
+                        // 1. Immediately hide old anchor in 0ms on Back / screen / dialog change -> ZERO ghosting!
                         hideAnchorImmediately()
                         if (!isKeyboardVisible) {
-                            syncTargetEditableBounds()
-                            // One quick follow-up after activity transition animation settles
-                            scheduleBoundsSync(130L)
+                            // 2. If we already learned this (app + screen + size) before, restore in 0ms!
+                            val cachedRect = loadCachedScreenRect(pkg, cls)
+                            if (cachedRect != null) {
+                                currentAnchorPackage = pkg
+                                currentTargetBounds = cachedRect
+                                notifyState()
+                                // Lightweight verification after transition settles
+                                scheduleBoundsSync(130L)
+                            } else {
+                                syncTargetEditableBounds()
+                                scheduleBoundsSync(140L)
+                            }
+                            // Cold-start safety net for heavy Compose/WebView apps (e.g. Gemini):
+                            // only runs if anchor is still null
+                            scheduleColdStartFollowUp(pkg, cls, 420L)
+                            scheduleColdStartFollowUp(pkg, cls, 850L)
                         }
                         return
                     }
@@ -201,6 +219,48 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun scheduleColdStartFollowUp(expectedPkg: String, expectedCls: String?, delayMs: Long) {
+        mainHandler.postDelayed({
+            if (!isKeyboardVisible &&
+                !isLiveSessionActive &&
+                currentTargetBounds == null &&
+                activeScreenPackage == expectedPkg &&
+                (expectedCls == null || activeScreenClass == expectedCls)
+            ) {
+                syncTargetEditableBounds()
+            }
+        }, delayMs)
+    }
+
+    private fun buildScreenCacheKey(pkg: String?, cls: String?): String? {
+        if (pkg.isNullOrBlank() || cls.isNullOrBlank()) return null
+        val dm = resources.displayMetrics
+        return "$pkg|$cls|${dm.widthPixels}x${dm.heightPixels}"
+    }
+
+    private fun loadCachedScreenRect(pkg: String?, cls: String?): Rect? {
+        val key = buildScreenCacheKey(pkg, cls) ?: return null
+        val raw = rectCachePrefs.getString(key, null) ?: return null
+        if (raw == "NONE") return null
+        val parts = raw.split(',')
+        if (parts.size != 4) return null
+        return try {
+            val r = Rect(parts[0].toInt(), parts[1].toInt(), parts[2].toInt(), parts[3].toInt())
+            if (r.width() >= 48 && r.height() >= 24) r else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveCachedScreenRect(pkg: String?, cls: String?, rect: Rect?) {
+        val key = buildScreenCacheKey(pkg, cls) ?: return
+        val value = if (rect != null) "${rect.left},${rect.top},${rect.right},${rect.bottom}" else "NONE"
+        val prev = rectCachePrefs.getString(key, null)
+        if (prev != value) {
+            rectCachePrefs.edit().putString(key, value).apply()
+        }
+    }
+
     fun requestImmediateBoundsSync() {
         mainHandler.post {
             updateKeyboardVisibility()
@@ -229,6 +289,7 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
         }
         cachedAnchorNode = null
+        isCurrentAnchorPlaceholder = false
     }
 
     private fun hideAnchorImmediately() {
@@ -248,7 +309,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     private fun fastRefreshCachedAnchor(): Boolean {
         val cached = cachedAnchorNode ?: return false
         return try {
-            if (!cached.refresh() || !cached.isEditable || !cached.isVisibleToUser || !cached.isEnabled) {
+            val validRole = if (isCurrentAnchorPlaceholder) {
+                cached.isVisibleToUser && cached.isEnabled
+            } else {
+                cached.isEditable && cached.isVisibleToUser && cached.isEnabled
+            }
+            if (!cached.refresh() || !validRole) {
                 false
             } else {
                 val visibleRect = computeVisibleEditableRect(cached) ?: return false
@@ -295,14 +361,24 @@ class VoiceAccessibilityService : AccessibilityService() {
             return
         }
 
-        val target = findTargetEditableNode()
+        var isPlaceholder = false
+        var target = findTargetEditableNode()
+        if (target == null) {
+            target = findPlaceholderInputNode()
+            if (target != null) {
+                isPlaceholder = true
+            }
+        }
+
         val newBounds: Rect? = if (target != null) {
             val visibleRect = computeVisibleEditableRect(target)
             if (visibleRect != null) {
                 clearCachedAnchor()
                 cachedAnchorNode = target // retain ownership for <1ms fast-path refresh
+                isCurrentAnchorPlaceholder = isPlaceholder
                 currentAnchorPackage = target.packageName?.toString()
                 currentAnchorViewId = target.viewIdResourceName
+                saveCachedScreenRect(activeScreenPackage, activeScreenClass, visibleRect)
                 visibleRect
             } else {
                 target.recycle()
@@ -315,6 +391,7 @@ class VoiceAccessibilityService : AccessibilityService() {
             clearCachedAnchor()
             currentAnchorPackage = null
             currentAnchorViewId = null
+            saveCachedScreenRect(activeScreenPackage, activeScreenClass, null)
             null
         }
 
@@ -526,6 +603,23 @@ class VoiceAccessibilityService : AccessibilityService() {
         val target = findTargetEditableNode()
         if (target == null) {
             isLiveSessionActive = false
+            // If we were anchored on a clickable placeholder bar (e.g. Naver Home green search bar
+            // or Gemini's initial prompt pill), tap it first to open the real EditText, then insert!
+            val anchorBounds = currentTargetBounds?.let { Rect(it) }
+                ?: cachedAnchorNode?.let { computeVisibleEditableRect(it) }
+            if (anchorBounds != null && anchorBounds.width() > 0 && anchorBounds.height() > 0) {
+                val myGen = ++insertGeneration
+                Log.i(TAG, "No real EditText yet; tapping placeholder bar to open input then inserting")
+                cachedAnchorNode?.let {
+                    try {
+                        it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (_: Exception) {
+                    }
+                }
+                dispatchTapGesture(anchorBounds.centerX().toFloat(), anchorBounds.centerY().toFloat())
+                waitForEditableAndInsert(myGen, textToInsert, retriesRemaining = 4)
+                return true
+            }
             Log.w(TAG, "No editable input node found on screen")
             return false
         }
@@ -842,11 +936,42 @@ class VoiceAccessibilityService : AccessibilityService() {
         val sixth: F
     )
 
+    private fun waitForEditableAndInsert(gen: Long, textToInsert: String, retriesRemaining: Int) {
+        mainHandler.postDelayed({
+            if (gen != insertGeneration) return@postDelayed
+            val realTarget = findTargetEditableNode()
+            if (realTarget != null) {
+                realTarget.recycle()
+                insertTextAndShowKeyboard(textToInsert)
+            } else if (retriesRemaining > 0) {
+                waitForEditableAndInsert(gen, textToInsert, retriesRemaining - 1)
+            } else {
+                Log.w(TAG, "Timed out waiting for real EditText after tapping placeholder bar")
+            }
+        }, 220L)
+    }
+
     /**
-     * Quick-tap passthrough: focuses & clicks (plus tap gesture for WebViews) so normal typing opens immediately.
+     * Quick-tap passthrough: focuses & clicks (plus tap gesture for WebViews and placeholder search bars)
+     * so normal typing opens immediately.
      */
     fun focusEditableAndShowKeyboard(): Boolean {
-        val target = findTargetEditableNode() ?: return false
+        val target = findTargetEditableNode()
+        if (target == null) {
+            val bounds = currentTargetBounds?.let { Rect(it) }
+                ?: cachedAnchorNode?.let { computeVisibleEditableRect(it) }
+                ?: return false
+            cachedAnchorNode?.let {
+                try {
+                    it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (_: Exception) {
+                }
+            }
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                dispatchTapGesture(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+            }
+            return true
+        }
         return try {
             val bounds = computeVisibleEditableRect(target) ?: Rect().also { target.getBoundsInScreen(it) }
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
@@ -1041,9 +1166,11 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         val rawEditables = mutableListOf<AccessibilityNodeInfo>()
-        val budget = intArrayOf(260)
+        val activeRootPkg = candidateRoots.firstOrNull()?.packageName?.toString()
+        val preferReverse = !isTopBarPrimaryApp(activeRootPkg)
+        val budget = intArrayOf(520)
         for (root in candidateRoots) {
-            collectEditables(root, rawEditables, depth = 0, budget = budget)
+            collectEditables(root, rawEditables, depth = 0, budget = budget, reverse = preferReverse)
             if (budget[0] <= 0) break
         }
 
@@ -1111,13 +1238,116 @@ class VoiceAccessibilityService : AccessibilityService() {
         return chosen
     }
 
+    /**
+     * Detects non-editable placeholder search/prompt bars (such as Naver Home's green search bar
+     * "검색어를 입력해주세요" or Gemini's initial "Gemini에게 물어보기" / "Ask Gemini" bar)
+     * so users can press & hold them directly on the very first screen.
+     */
+    private fun findPlaceholderInputNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        if (screenW <= 0 || screenH <= 0) {
+            root.recycle()
+            return null
+        }
+
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        val budget = intArrayOf(380)
+        val rootPkg = root.packageName?.toString()
+        val reverse = !isTopBarPrimaryApp(rootPkg)
+
+        fun isPlaceholderMatch(node: AccessibilityNodeInfo, rect: Rect): Boolean {
+            if (rect.width() < (screenW * 0.38f).toInt()) return false
+            if (rect.height() < 32 || rect.height() > (screenH * 0.16f).toInt()) return false
+
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+            val combined = "$text $desc $hint".lowercase()
+
+            val hasPromptPhrase =
+                combined.contains("검색어를 입력") ||
+                combined.contains("검색어 입력") ||
+                combined.contains("검색 또는 url") ||
+                combined.contains("주소 또는 검색어") ||
+                combined.contains("gemini에게 물어보기") ||
+                combined.contains("ask gemini") ||
+                combined.contains("무엇이든 물어보세요") ||
+                combined.contains("메시지 입력") ||
+                combined.contains("메시지를 입력") ||
+                combined.contains("ask anything")
+
+            if (hasPromptPhrase) return true
+
+            // Naver Home top search bar fallback by viewIdResourceName
+            if (rootPkg == "com.nhn.android.search" && rect.top < (screenH * 0.30f).toInt()) {
+                val vid = node.viewIdResourceName?.lowercase().orEmpty()
+                if (vid.contains("search") || vid.contains("query") || vid.contains("input")) {
+                    if (node.isClickable || rect.width() >= (screenW * 0.50f).toInt()) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 20 || budget[0] <= 0) return
+            budget[0]--
+            if (!node.isVisibleToUser) return
+
+            if (node.isEnabled) {
+                val rect = computeVisibleEditableRect(node)
+                if (rect != null && isPlaceholderMatch(node, rect)) {
+                    candidates.add(AccessibilityNodeInfo.obtain(node) to rect)
+                    return
+                }
+            }
+
+            val count = node.childCount
+            if (reverse) {
+                for (i in count - 1 downTo 0) {
+                    if (budget[0] <= 0) break
+                    val child = node.getChild(i) ?: continue
+                    walk(child, depth + 1)
+                    child.recycle()
+                }
+            } else {
+                for (i in 0 until count) {
+                    if (budget[0] <= 0) break
+                    val child = node.getChild(i) ?: continue
+                    walk(child, depth + 1)
+                    child.recycle()
+                }
+            }
+        }
+
+        walk(root, 0)
+        root.recycle()
+
+        if (candidates.isEmpty()) return null
+
+        val chosen = if (isTopBarPrimaryApp(rootPkg)) {
+            candidates.minByOrNull { (_, rect) -> rect.top }?.first
+        } else {
+            candidates.maxByOrNull { (_, rect) -> rect.bottom }?.first
+        }
+        for ((node, _) in candidates) {
+            if (node !== chosen) node.recycle()
+        }
+        return chosen
+    }
+
     private fun collectEditables(
         node: AccessibilityNodeInfo,
         out: MutableList<AccessibilityNodeInfo>,
         depth: Int,
-        budget: IntArray
+        budget: IntArray,
+        reverse: Boolean
     ) {
-        if (depth > 22 || budget[0] <= 0) return
+        if (depth > 24 || budget[0] <= 0) return
         budget[0]--
         if (!node.isVisibleToUser) return
         if (node.isEditable && node.isEnabled) {
@@ -1126,11 +1356,20 @@ class VoiceAccessibilityService : AccessibilityService() {
             return
         }
         val count = node.childCount
-        for (i in 0 until count) {
-            if (budget[0] <= 0) break
-            val child = node.getChild(i) ?: continue
-            collectEditables(child, out, depth + 1, budget)
-            child.recycle()
+        if (reverse) {
+            for (i in count - 1 downTo 0) {
+                if (budget[0] <= 0) break
+                val child = node.getChild(i) ?: continue
+                collectEditables(child, out, depth + 1, budget, reverse)
+                child.recycle()
+            }
+        } else {
+            for (i in 0 until count) {
+                if (budget[0] <= 0) break
+                val child = node.getChild(i) ?: continue
+                collectEditables(child, out, depth + 1, budget, reverse)
+                child.recycle()
+            }
         }
     }
 }
