@@ -95,8 +95,13 @@ class VoiceOverlayService : Service() {
     private var downRawY = 0f
     private var recordingStartMs = 0L
 
-    private val holdTriggerDelayMs = 120L
+    private val holdTriggerDelayMs = 95L
     private val cancelSwipeThresholdDp = 95f
+
+    private var lastAnchorX = Int.MIN_VALUE
+    private var lastAnchorY = Int.MIN_VALUE
+    private var lastAnchorW = -1
+    private var lastAnchorH = -1
 
     private val startHoldRunnable = Runnable {
         beginVoiceRecording()
@@ -118,6 +123,7 @@ class VoiceOverlayService : Service() {
         isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         speechManager = PrioritySpeechManager(this)
+        speechManager.preWarm()
 
         startForegroundSafely()
         attachWindows()
@@ -330,12 +336,24 @@ class VoiceOverlayService : Service() {
             return
         }
 
+        val wasGone = anchor.visibility != View.VISIBLE
+        val boundsChanged = lastAnchorX != rect.left ||
+            lastAnchorY != rect.top ||
+            lastAnchorW != rect.width() ||
+            lastAnchorH != rect.height()
+
+        if (!wasGone && !boundsChanged) return
+
         params.x = rect.left
         params.y = rect.top
         params.width = rect.width()
         params.height = rect.height()
+        lastAnchorX = rect.left
+        lastAnchorY = rect.top
+        lastAnchorW = rect.width()
+        lastAnchorH = rect.height()
 
-        if (anchor.visibility != View.VISIBLE) {
+        if (wasGone) {
             anchor.visibility = View.VISIBLE
         }
         try {
@@ -350,6 +368,7 @@ class VoiceOverlayService : Service() {
                 downRawY = event.rawY
                 isHoldingForVoice = false
                 isCancelZone = false
+                speechManager.preWarm()
                 mainHandler.removeCallbacks(startHoldRunnable)
                 mainHandler.postDelayed(startHoldRunnable, holdTriggerDelayMs)
             }

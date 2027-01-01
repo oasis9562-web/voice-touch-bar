@@ -43,9 +43,10 @@ class PrioritySpeechManager(private val context: Context) {
 
     companion object {
         private const val TAG = "PrioritySpeechManager"
-        private const val STOP_TIMEOUT_MS = 1600L
-        private const val CONTINUATION_DELAY_MS = 80L
-        private const val RETRY_DELAY_MS = 220L
+        private const val STOP_TIMEOUT_WITH_TEXT_MS = 550L
+        private const val STOP_TIMEOUT_EMPTY_MS = 1200L
+        private const val CONTINUATION_DELAY_MS = 40L
+        private const val RETRY_DELAY_MS = 200L
         private const val BEEP_MUTE_DURATION_MS = 380L
     }
 
@@ -53,6 +54,7 @@ class PrioritySpeechManager(private val context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var boundEngineKey: String? = null
     private var listener: Listener? = null
 
     private var engines: List<EngineInfo> = emptyList()
@@ -83,6 +85,42 @@ class PrioritySpeechManager(private val context: Context) {
 
     init {
         refreshEngines()
+    }
+
+    /**
+     * Pre-creates and binds SpeechRecognizer on the main thread so the remote RecognitionService
+     * IPC connection is already warm before the user finishes holding the input box.
+     */
+    fun preWarm() {
+        mainHandler.post {
+            if (isHolding || isFinishing) return@post
+            if (engines.isEmpty()) refreshEngines()
+            val engine = engines.getOrNull(0)
+            val key = engineKey(engine)
+            if (speechRecognizer != null && boundEngineKey == key) return@post
+            destroyRecognizer()
+            createRecognizerForEngine(engine)
+        }
+    }
+
+    private fun engineKey(engine: EngineInfo?): String {
+        return engine?.component?.flattenToShortString() ?: "__default__"
+    }
+
+    private fun createRecognizerForEngine(engine: EngineInfo?): SpeechRecognizer? {
+        return try {
+            val r = if (engine?.component != null) {
+                SpeechRecognizer.createSpeechRecognizer(context, engine.component)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(context)
+            }
+            speechRecognizer = r
+            boundEngineKey = engineKey(engine)
+            r
+        } catch (e: Exception) {
+            Log.w(TAG, "createSpeechRecognizer failed for ${engine?.component}: ${e.message}")
+            null
+        }
     }
 
     fun refreshEngines(): List<EngineInfo> {
@@ -172,7 +210,6 @@ class PrioritySpeechManager(private val context: Context) {
             consecutiveTransientErrors = 0
             mainHandler.removeCallbacks(finishTimeoutRunnable)
 
-            destroyRecognizer()
             if (engines.isEmpty()) refreshEngines()
             currentEngineIndex = 0
 
@@ -183,31 +220,31 @@ class PrioritySpeechManager(private val context: Context) {
     private fun startCycle(mySession: Long, isContinuation: Boolean) {
         if (mySession != sessionId || resultDelivered || !isHolding) return
 
-        destroyRecognizer()
         val engine = engines.getOrNull(currentEngineIndex)
-        Log.d(TAG, "Starting cycle session=$mySession cont=$isContinuation engine=${engine?.label}")
+        val desiredKey = engineKey(engine)
+        Log.d(TAG, "Starting cycle session=$mySession cont=$isContinuation engine=${engine?.label} warm=${speechRecognizer != null && boundEngineKey == desiredKey}")
 
         if (isContinuation) {
             suppressBeepBriefly()
         }
 
-        val recognizer = try {
-            if (engine?.component != null) {
-                SpeechRecognizer.createSpeechRecognizer(context, engine.component)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(context)
+        val recognizer = if (speechRecognizer != null && boundEngineKey == desiredKey) {
+            speechRecognizer!!
+        } else {
+            destroyRecognizer()
+            createRecognizerForEngine(engine) ?: run {
+                markEngineFailed(engine)
+                if (advanceEngine()) {
+                    startCycle(mySession, isContinuation)
+                    return
+                }
+                val fallback = SpeechRecognizer.createSpeechRecognizer(context)
+                speechRecognizer = fallback
+                boundEngineKey = "__default__"
+                fallback
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "createSpeechRecognizer failed for ${engine?.component}: ${e.message}")
-            markEngineFailed(engine)
-            if (advanceEngine()) {
-                startCycle(mySession, isContinuation)
-                return
-            }
-            SpeechRecognizer.createSpeechRecognizer(context)
         }
 
-        speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (mySession != sessionId) return
@@ -307,7 +344,6 @@ class PrioritySpeechManager(private val context: Context) {
             override fun onResults(results: Bundle?) {
                 if (mySession != sessionId) return
                 mainHandler.removeCallbacks(finishTimeoutRunnable)
-                destroyRecognizer()
 
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val segment = matches?.firstOrNull()?.trim().orEmpty().ifBlank { currentSegmentPartial }
@@ -414,7 +450,12 @@ class PrioritySpeechManager(private val context: Context) {
             } catch (_: Exception) {
             }
             mainHandler.removeCallbacks(finishTimeoutRunnable)
-            mainHandler.postDelayed(finishTimeoutRunnable, STOP_TIMEOUT_MS)
+            val timeoutMs = if (combinedTranscript().isNotBlank()) {
+                STOP_TIMEOUT_WITH_TEXT_MS
+            } else {
+                STOP_TIMEOUT_EMPTY_MS
+            }
+            mainHandler.postDelayed(finishTimeoutRunnable, timeoutMs)
         }
     }
 
@@ -458,7 +499,10 @@ class PrioritySpeechManager(private val context: Context) {
 
     private fun deliverFinalOrError() {
         if (resultDelivered) return
-        destroyRecognizer()
+        try {
+            speechRecognizer?.cancel()
+        } catch (_: Exception) {
+        }
         val total = combinedTranscript()
         if (total.isNotBlank()) {
             deliverText(sessionId, total)
@@ -477,7 +521,6 @@ class PrioritySpeechManager(private val context: Context) {
         isHolding = false
         isFinishing = false
         mainHandler.removeCallbacks(finishTimeoutRunnable)
-        destroyRecognizer()
         restoreMutedStreams()
         listener?.onFinalText(text.trim())
     }
@@ -530,6 +573,7 @@ class PrioritySpeechManager(private val context: Context) {
     private fun destroyRecognizer() {
         val r = speechRecognizer ?: return
         speechRecognizer = null
+        boundEngineKey = null
         try {
             r.cancel()
         } catch (_: Exception) {

@@ -73,6 +73,7 @@ class VoiceAccessibilityService : AccessibilityService() {
     private val rectCachePrefs by lazy {
         getSharedPreferences("voicetouch_screen_rect_cache", Context.MODE_PRIVATE)
     }
+    private val rectMemoryCache = HashMap<String, String>()
 
     // Monotonic generation counter to cancel stale delayed paste/verification callbacks
     private var insertGeneration: Long = 0L
@@ -88,6 +89,7 @@ class VoiceAccessibilityService : AccessibilityService() {
     private var liveOriginalCursorEnd: Int = 0
     private var liveNeedsLeadingSpace: Boolean = false
     private var liveLastInserted: String = ""
+    private var lastLiveUpdateMs: Long = 0L
 
     private var scheduledSyncAtMs: Long = Long.MAX_VALUE
     private val syncRunnable = Runnable {
@@ -140,21 +142,21 @@ class VoiceAccessibilityService : AccessibilityService() {
                                 currentTargetBounds = cachedRect
                                 notifyState()
                                 // Lightweight verification after transition settles
-                                scheduleBoundsSync(130L)
+                                scheduleBoundsSync(150L)
                             } else {
                                 syncTargetEditableBounds()
-                                scheduleBoundsSync(140L)
+                                scheduleBoundsSync(160L)
                             }
                             // Cold-start safety net for heavy Compose/WebView apps (e.g. Gemini):
                             // only runs if anchor is still null
-                            scheduleColdStartFollowUp(pkg, cls, 420L)
-                            scheduleColdStartFollowUp(pkg, cls, 850L)
+                            scheduleColdStartFollowUp(pkg, cls, 450L)
+                            scheduleColdStartFollowUp(pkg, cls, 900L)
                         }
                         return
                     }
                 }
                 if (!isKeyboardVisible && !isLiveSessionActive) {
-                    scheduleBoundsSync(20L)
+                    scheduleBoundsSync(40L)
                 }
             }
 
@@ -163,7 +165,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 if (!isKeyboardVisible && !isLiveSessionActive) {
                     if (!fastRefreshCachedAnchor()) {
                         hideAnchorImmediately()
-                        scheduleBoundsSync(0L)
+                        scheduleBoundsSync(30L)
                     }
                 }
             }
@@ -173,7 +175,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                     if (!fastRefreshCachedAnchor()) {
                         // Anchor scrolled off-screen or detached -> hide immediately in 0ms, then rescan
                         hideAnchorImmediately()
-                        scheduleBoundsSync(35L)
+                        scheduleBoundsSync(80L)
                     }
                 }
             }
@@ -183,10 +185,10 @@ class VoiceAccessibilityService : AccessibilityService() {
                     if (cachedAnchorNode != null) {
                         if (!fastRefreshCachedAnchor()) {
                             hideAnchorImmediately()
-                            scheduleBoundsSync(40L)
+                            scheduleBoundsSync(90L)
                         }
                     } else {
-                        scheduleBoundsSync(50L)
+                        scheduleBoundsSync(120L)
                     }
                 }
             }
@@ -202,7 +204,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 if (!isLiveSessionActive) {
                     captureCursorFromNode(event.source, event.packageName?.toString())
                     if (!isKeyboardVisible && !fastRefreshCachedAnchor()) {
-                        scheduleBoundsSync(50L)
+                        scheduleBoundsSync(90L)
                     }
                 }
             }
@@ -212,7 +214,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 if (!isLiveSessionActive) {
                     captureCursorFromNode(event.source, event.packageName?.toString())
                     if (!isKeyboardVisible) {
-                        scheduleBoundsSync(30L)
+                        scheduleBoundsSync(45L)
                     }
                 }
             }
@@ -240,7 +242,9 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     private fun loadCachedScreenRect(pkg: String?, cls: String?): Rect? {
         val key = buildScreenCacheKey(pkg, cls) ?: return null
-        val raw = rectCachePrefs.getString(key, null) ?: return null
+        val raw = rectMemoryCache[key] ?: rectCachePrefs.getString(key, null)?.also {
+            rectMemoryCache[key] = it
+        } ?: return null
         if (raw == "NONE") return null
         val parts = raw.split(',')
         if (parts.size != 4) return null
@@ -255,9 +259,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     private fun saveCachedScreenRect(pkg: String?, cls: String?, rect: Rect?) {
         val key = buildScreenCacheKey(pkg, cls) ?: return
         val value = if (rect != null) "${rect.left},${rect.top},${rect.right},${rect.bottom}" else "NONE"
-        val prev = rectCachePrefs.getString(key, null)
+        val prev = rectMemoryCache[key] ?: rectCachePrefs.getString(key, null)
         if (prev != value) {
+            rectMemoryCache[key] = value
             rectCachePrefs.edit().putString(key, value).apply()
+        } else if (!rectMemoryCache.containsKey(key)) {
+            rectMemoryCache[key] = value
         }
     }
 
@@ -352,10 +359,13 @@ class VoiceAccessibilityService : AccessibilityService() {
             if (imeNowVisible) {
                 hideAnchorImmediately()
             } else {
-                // Sync immediately and again after keyboard slide-down animation finishes
-                syncTargetEditableBounds()
-                mainHandler.postDelayed({ syncTargetEditableBounds() }, 180L)
-                mainHandler.postDelayed({ syncTargetEditableBounds() }, 360L)
+                // Sync once shortly after dismiss, and a single follow-up after slide-down finishes
+                scheduleBoundsSync(40L)
+                mainHandler.postDelayed({
+                    if (!isKeyboardVisible && !isLiveSessionActive && !fastRefreshCachedAnchor()) {
+                        syncTargetEditableBounds()
+                    }
+                }, 280L)
             }
         }
     }
@@ -539,11 +549,21 @@ class VoiceAccessibilityService : AccessibilityService() {
     fun updateLiveDictation(partialText: String) {
         val trimmed = partialText.trim()
         if (trimmed.isEmpty() || trimmed == liveLastInserted) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (isLiveSessionActive && (now - lastLiveUpdateMs) < 70L) return
+
         if (!isLiveSessionActive) {
             if (!beginLiveDictation()) return
         }
 
-        val target = findTargetEditableNode() ?: return
+        // Fast-path: reuse cachedAnchorNode without full accessibility tree traversal
+        val cached = cachedAnchorNode
+        val useCached = cached != null && !isCurrentAnchorPlaceholder && try {
+            cached.refresh() && cached.isEditable && cached.isVisibleToUser
+        } catch (_: Exception) {
+            false
+        }
+        val target = if (useCached) cached!! else (findTargetEditableNode() ?: return)
         try {
             val finalInsertion = if (liveNeedsLeadingSpace && !trimmed.first().isWhitespace()) {
                 " $trimmed"
@@ -558,10 +578,13 @@ class VoiceAccessibilityService : AccessibilityService() {
             }
             if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)) {
                 liveLastInserted = trimmed
+                lastLiveUpdateMs = now
                 applySelection(target, newCursorPos)
             }
         } finally {
-            target.recycle()
+            if (!useCached) {
+                target.recycle()
+            }
         }
     }
 
@@ -1250,6 +1273,18 @@ class VoiceAccessibilityService : AccessibilityService() {
      */
     private fun findPlaceholderInputNode(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null
+        val rootPkg = root.packageName?.toString()
+        // Skip system launchers and SystemUI where placeholder search bars should not trigger full scans
+        if (rootPkg == null ||
+            rootPkg == "com.android.systemui" ||
+            rootPkg == "com.sec.android.app.launcher" ||
+            rootPkg == "com.google.android.apps.nexuslauncher" ||
+            rootPkg == packageName
+        ) {
+            root.recycle()
+            return null
+        }
+
         val dm = resources.displayMetrics
         val screenW = dm.widthPixels
         val screenH = dm.heightPixels
@@ -1259,32 +1294,34 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-        val budget = intArrayOf(380)
-        val rootPkg = root.packageName?.toString()
+        val budget = intArrayOf(220)
         val reverse = !isTopBarPrimaryApp(rootPkg)
+        val minWidth = (screenW * 0.38f).toInt()
+        val maxHeight = (screenH * 0.16f).toInt()
+        val tmpRect = Rect()
 
         fun isPlaceholderMatch(node: AccessibilityNodeInfo, rect: Rect): Boolean {
-            if (rect.width() < (screenW * 0.38f).toInt()) return false
-            if (rect.height() < 32 || rect.height() > (screenH * 0.16f).toInt()) return false
+            if (rect.width() < minWidth) return false
+            if (rect.height() < 32 || rect.height() > maxHeight) return false
 
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
             val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
-            val combined = "$text $desc $hint".lowercase()
-
-            val hasPromptPhrase =
-                combined.contains("검색어를 입력") ||
-                combined.contains("검색어 입력") ||
-                combined.contains("검색 또는 url") ||
-                combined.contains("주소 또는 검색어") ||
-                combined.contains("gemini에게 물어보기") ||
-                combined.contains("ask gemini") ||
-                combined.contains("무엇이든 물어보세요") ||
-                combined.contains("메시지 입력") ||
-                combined.contains("메시지를 입력") ||
-                combined.contains("ask anything")
-
-            if (hasPromptPhrase) return true
+            if (text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty()) {
+                val combined = "$text $desc $hint".lowercase()
+                val hasPromptPhrase =
+                    combined.contains("검색어를 입력") ||
+                    combined.contains("검색어 입력") ||
+                    combined.contains("검색 또는 url") ||
+                    combined.contains("주소 또는 검색어") ||
+                    combined.contains("gemini에게 물어보기") ||
+                    combined.contains("ask gemini") ||
+                    combined.contains("무엇이든 물어보세요") ||
+                    combined.contains("메시지 입력") ||
+                    combined.contains("메시지를 입력") ||
+                    combined.contains("ask anything")
+                if (hasPromptPhrase) return true
+            }
 
             // Naver Home top search bar fallback by viewIdResourceName
             if (rootPkg == "com.nhn.android.search" && rect.top < (screenH * 0.30f).toInt()) {
@@ -1299,14 +1336,18 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 22 || budget[0] <= 0) return
+            if (depth > 18 || budget[0] <= 0) return
             budget[0]--
 
             if (node.isVisibleToUser && node.isEnabled) {
-                val rect = computeVisibleEditableRect(node)
-                if (rect != null && isPlaceholderMatch(node, rect)) {
-                    candidates.add(AccessibilityNodeInfo.obtain(node) to rect)
-                    return
+                // Cheap bounds + text match FIRST (0 parent-chain IPC); only call computeVisibleEditableRect on matches!
+                node.getBoundsInScreen(tmpRect)
+                if (isPlaceholderMatch(node, tmpRect)) {
+                    val rect = computeVisibleEditableRect(node)
+                    if (rect != null) {
+                        candidates.add(AccessibilityNodeInfo.obtain(node) to rect)
+                        return
+                    }
                 }
             }
 

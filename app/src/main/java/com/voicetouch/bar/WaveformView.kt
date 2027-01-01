@@ -22,9 +22,14 @@ class WaveformView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private val barCount = 24
+    private val barCount = 16
     private val currentHeights = FloatArray(barCount) { 0.14f }
     private val targetHeights = FloatArray(barCount) { 0.14f }
+    private val envelopes = FloatArray(barCount) { i ->
+        val center = (barCount - 1) / 2f
+        val distFromCenter = kotlin.math.abs(i - center) / center
+        1.0f - (distFromCenter * 0.62f)
+    }
     private var phase = 0f
     private var currentAmplitude = 0.18f
     private var isActive = false
@@ -38,15 +43,15 @@ class WaveformView @JvmOverloads constructor(
     private val frameRunnable = object : Runnable {
         override fun run() {
             if (!isActive) return
-            phase += 0.24f
+            phase += 0.36f
             updateBarTargets()
             for (i in 0 until barCount) {
-                currentHeights[i] += (targetHeights[i] - currentHeights[i]) * 0.32f
+                currentHeights[i] += (targetHeights[i] - currentHeights[i]) * 0.42f
             }
             // Gently decay amplitude toward breathing baseline
-            currentAmplitude = max(0.16f, currentAmplitude * 0.90f)
+            currentAmplitude = max(0.16f, currentAmplitude * 0.86f)
             invalidate()
-            postDelayed(this, 24L)
+            postDelayed(this, 40L)
         }
     }
 
@@ -84,14 +89,11 @@ class WaveformView @JvmOverloads constructor(
     }
 
     private fun updateBarTargets() {
-        val center = (barCount - 1) / 2f
         for (i in 0 until barCount) {
-            val distFromCenter = kotlin.math.abs(i - center) / center
-            val envelope = 1.0f - (distFromCenter * 0.62f)
-            val wave1 = sin(phase + i * 0.55f).toFloat()
-            val wave2 = sin(phase * 1.45f - i * 0.35f + PI.toFloat() / 3f).toFloat()
+            val wave1 = sin(phase + i * 0.65f).toFloat()
+            val wave2 = sin(phase * 1.45f - i * 0.42f + PI.toFloat() / 3f).toFloat()
             val combinedWave = ((wave1 + wave2) * 0.25f + 0.5f).coerceIn(0.15f, 1.0f)
-            targetHeights[i] = (0.12f + currentAmplitude * envelope * combinedWave * 0.88f)
+            targetHeights[i] = (0.12f + currentAmplitude * envelopes[i] * combinedWave * 0.88f)
                 .coerceIn(0.10f, 1.0f)
         }
     }
