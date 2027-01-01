@@ -331,7 +331,12 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     private fun updateKeyboardVisibility() {
         val imeNowVisible = try {
-            windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            windows.any { win ->
+                if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@any false
+                val r = Rect()
+                win.getBoundsInScreen(r)
+                r.height() > 100 && r.width() > 100
+            }
         } catch (_: Exception) {
             false
         }
@@ -1294,11 +1299,10 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 20 || budget[0] <= 0) return
+            if (depth > 22 || budget[0] <= 0) return
             budget[0]--
-            if (!node.isVisibleToUser) return
 
-            if (node.isEnabled) {
+            if (node.isVisibleToUser && node.isEnabled) {
                 val rect = computeVisibleEditableRect(node)
                 if (rect != null && isPlaceholderMatch(node, rect)) {
                     candidates.add(AccessibilityNodeInfo.obtain(node) to rect)
@@ -1347,10 +1351,12 @@ class VoiceAccessibilityService : AccessibilityService() {
         budget: IntArray,
         reverse: Boolean
     ) {
-        if (depth > 24 || budget[0] <= 0) return
+        if (depth > 28 || budget[0] <= 0) return
         budget[0]--
-        if (!node.isVisibleToUser) return
-        if (node.isEditable && node.isEnabled) {
+        // IMPORTANT: Do NOT abort descending when a parent container reports isVisibleToUser == false.
+        // In Compose (Gemini), WebView/Chrome (Antigravity), and Naver, wrapper ViewGroups often
+        // report isVisibleToUser == false while their child EditText/textarea is visible and editable!
+        if (node.isEditable && node.isVisibleToUser && node.isEnabled) {
             out.add(AccessibilityNodeInfo.obtain(node))
             // An editable leaf rarely wraps another editable; skip descending into its children
             return
